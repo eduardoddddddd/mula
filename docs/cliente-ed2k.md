@@ -34,6 +34,23 @@ Referencia: código de aMule 3.0.1 (`github.com/amule-org/amule`, etiqueta `3.0.
     - `mula kad buscar debian iso`: 11 de 12 nodos responsables contestan y salen 421 archivos distintos en ~13 s.
     - `mula kad fuentes <ed2k de debian-13.7.0-amd64-netinst.iso>`: 3 fuentes directas con IP:puerto, cuyas opciones de cifrado son 0x02, 0x03 y 0x07. La de 0x07 exige ofuscación, así que la fase 4 necesita el cifrado TCP.
   - Prueba local: búsqueda por palabra y de fuentes en la red simulada.
+- **Fase 4, hecha para descargar de una sola fuente (27-11-2026).**
+  - Lo que incluye, en `src/Ed2k/Tcp`:
+    - `Ed2kConnection`: cabecera TCP, paquetes comprimidos 0xD4 y ofuscación RC4 cliente → cliente.
+    - `Ed2kTag`: formato clásico y compacto, STR1..16.
+    - `Ed2kHello`, con un hash de usuario persistente en `~/.mula/userhash`.
+    - `Ed2kDownloader`: HELLO → REQUESTFILENAME + SETREQFILEID → FILESTATUS → HASHSET (comprobado contra el hash del archivo) → STARTUPLOADREQ → cola o ACCEPT → REQUESTPARTS (3 bloques de 180 KiB) → SENDINGPART, con MD4 por parte y hash ed2k final.
+  - Prueba contra el aMule 3.0.1 de la Ally (`mula kad descargar … --fuente 192.168.1.13:60761`):
+    - En claro: 2/2 partes con MD4 correcto.
+    - Ofuscado: archivo completo de 714,6 MB en 87 s (7,5 MB/s), 78/78 partes y **hash ed2k del archivo correcto**.
+  - Prueba en Internet: con las fuentes de Kad, un aMule 2.3.3 desconocido nos dio hueco y la parte 1 de `debian-13.7.0-amd64-netinst.iso` llegó con el MD4 correcto (38 KB/s, el límite de esa persona). La fuente que exige ofuscación no acepta ni la conexión TCP: está apagada o detrás de un cortafuegos.
+  - Pruebas locales: un subidor falso (`tests/Ed2k.Tests/FakeUploader.cs`) con la parte servidora de la ofuscación, cola y bloques de 10 KiB. Descarga completa en claro y ofuscada; 92 comprobaciones.
+  - Pendiente, pasa a la fase 5:
+    - Compresión: no se anuncia (`DataCompVer = 0`), así que nadie nos manda OP_COMPRESSEDPART.
+    - AICH: no se anuncia.
+    - `REQUESTPARTS_I64`: escrito, pero sin probar con un archivo de más de 4 GB.
+    - Mantener el sitio en la cola sin la conexión abierta (reask UDP).
+    - Descargar de varias fuentes a la vez.
 
 Estimación (sesiones largas de agente): fases 1-3, 3-4; fase 4, 2-3; fases 5-6, 6-8 más pruebas en la red real.
 
@@ -45,6 +62,12 @@ Estimación (sesiones largas de agente): fases 1-3, 3-4; fase 4, 2-3; fases 5-6,
   - Magia `0x395F2EC1`, relleno y dos claves de verificación de 4 bytes (el comentario de aMule dice 2, pero el código lee 4).
 - Mientras no exista la prueba de cortafuegos, nuestro HELLO lleva `KADMISCOPTIONS` = UDP y TCP con cortafuegos. Así los demás no nos meten en sus tablas, igual que hace aMule cuando no es accesible.
 - Paquetes Kad enviados sin cifrar en las fases 1-3.
+- Saludo TCP:
+  - Se anuncia compatibilidad con aMule 3.0.1 (`SO_AMULE`) y el nombre real en `ET_MOD_VERSION` = «mula».
+  - Solo se anuncian las capacidades implementadas: archivos grandes y ofuscación como cliente; ni compresión, ni intercambio de fuentes, ni AICH, ni UDP.
+  - Se manda ID 0, así que el otro usa la IP desde la que conectamos. Mandar una IP que no cuadra activa el «paranoid filter» de aMule.
+- El hash de usuario se crea una vez y no cambia: aMule banea a quien cambia de hash desde la misma IP.
+- Ofuscación TCP: clave = MD5(hash de usuario del otro + 34/203 + 4 bytes aleatorios), descartando los 1024 primeros bytes de RC4. Los 5 primeros bytes (marcador y parte aleatoria) van en claro. Magia `0x835E6FC4`. El hash de usuario de una fuente sale de la respuesta Kad (`answer`).
 - Búsqueda: se pregunta a los nodos encontrados por la búsqueda iterativa que comparten 8 bits o más con el objetivo (`SEARCHTOLERANCE` = 2^24 sobre la palabra alta). Se recogen respuestas durante una ventana fija, 8 s por defecto. El filtro por las demás palabras se aplica también en local, como subcadena, igual que el nodo remoto.
 - Los ID que salen de un hash MD4 (palabras, archivos, usuarios) se leen como big-endian (`SetValueBE`). En el cable van como cuatro `uint32` little-endian, así que cada grupo de 4 bytes del hash aparece invertido. aMule acepta paquetes en claro (`EncryptedDatagramSocket::DecryptReceivedClient` los deja pasar si empiezan por `0xE4`/`0xE5`). La ofuscación llega en la fase 6.
 - Cada ID Kad (128 bits) se serializa como cuatro `uint32` little-endian, de la palabra más significativa a la menos (`CFileDataIO::WriteUInt128`).

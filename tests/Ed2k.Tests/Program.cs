@@ -231,5 +231,47 @@ try
 }
 finally { foreach (var n in net) n.Dispose(); }
 
+// ===================== Fase 4 =====================
+
+// Etiquetas eD2k: formato clásico al escribir; compacto y STRn al leer.
+var tagOut = KadWire.Build(w => Mula.Ed2k.Tcp.Ed2kTag.Integer(0x11, 0x3C).Write(w));
+Check(Hex(tagOut) == "030100113c000000", "etiqueta eD2k entera: UINT32, uint16 1, ID y valor");
+var strTag = KadWire.Parse([0x80 | 0x14, 0x01, (byte)'h', (byte)'o', (byte)'l', (byte)'a'], Mula.Ed2k.Tcp.Ed2kTag.Read);
+Check(strTag is { Id: 0x01, Text: "hola" }, "etiqueta compacta STR4");
+var u8Tag = KadWire.Parse([0x80 | 0x09, 0xFB, 7], Mula.Ed2k.Tcp.Ed2kTag.Read);
+Check(u8Tag is { Id: 0xFB, Int: 7 }, "etiqueta compacta UINT8");
+
+// Saludo: ida y vuelta, y versión legible.
+var me = Mula.Ed2k.Tcp.UserHash.New();
+Check(me[5] == 14 && me[14] == 111, "hash de usuario con las marcas de eMule");
+var helloBytes = Mula.Ed2k.Tcp.Ed2kHello.Mine(me, "mula").Encode(isHello: true);
+var helloBack = Mula.Ed2k.Tcp.Ed2kHello.Parse(helloBytes, isHello: true);
+Check(helloBytes[0] == 16 && helloBack.UserHash.SequenceEqual(me) && helloBack.Nick == "mula" && helloBack.Mod == "mula", "HELLO: ida y vuelta");
+Check(helloBack.Software == "aMule 3.0.1" && helloBack.SupportsCrypt && !helloBack.RequiresCrypt && helloBack.SupportsLargeFiles, "HELLO: versión y banderas");
+
+// FILESTATUS.
+Check(Mula.Ed2k.Tcp.Ed2kDownloader.ParseStatus([.. new byte[16], 0, 0], 5).All(x => x), "FILESTATUS con 0 partes = completo");
+Check(Mula.Ed2k.Tcp.Ed2kDownloader.ParseStatus([.. new byte[16], 10, 0, 0b0000_0101, 0b10], 10) is [true, false, true, false, false, false, false, false, false, true], "FILESTATUS: un bit por parte");
+
+// Descarga completa contra un subidor falso, en claro y ofuscada (con QUEUERANKING antes de aceptar).
+var content = new byte[Ed2kHash.PartSize + 777_777];
+new Random(7).NextBytes(content);
+foreach (bool obfuscate in new[] { false, true })
+{
+    await using var fake = new FakeUploader(content) { RequireObfuscation = obfuscate };
+    string outFile = Path.Combine(Path.GetTempPath(), $"mula-test-{Guid.NewGuid():N}.part");
+    try
+    {
+        var dl = new Mula.Ed2k.Tcp.Ed2kDownloader(me) { ReplyTimeout = TimeSpan.FromSeconds(5) };
+        var src = new Mula.Ed2k.Tcp.Ed2kSource(new IPEndPoint(IPAddress.Loopback, fake.Port), obfuscate ? fake.UserHash : null, (byte)(obfuscate ? 0x07 : 0));
+        var rep = await dl.DownloadAsync(src, fake.Link, outFile, null, TimeSpan.FromSeconds(5));
+        string mode = obfuscate ? "ofuscada" : "en claro";
+        Check(rep.Stopped is null && rep.Parts.Count == 2 && rep.Parts.All(x => x.Verified), $"descarga {mode}: 2 partes verificadas ({rep.Stopped})");
+        Check(rep.FileVerified && rep.QueueRank == 3 && rep.Obfuscated == obfuscate && fake.SawObfuscation == obfuscate, $"descarga {mode}: hash del archivo, puesto en cola y modo");
+        Check(File.ReadAllBytes(outFile).SequenceEqual(content), $"descarga {mode}: bytes idénticos");
+    }
+    finally { File.Delete(outFile); }
+}
+
 Console.WriteLine(failures == 0 ? $"OK: {passed} comprobaciones." : $"{failures} fallo(s), {passed} bien.");
 return failures == 0 ? 0 : 1;

@@ -1,0 +1,145 @@
+using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using Mula.Ed2k;
+using Mula.Ed2k.Kad;
+using Mula.Ed2k.Tcp;
+
+/// <summary>
+/// Un «aMule» mínimo que sube un archivo en memoria, con la parte servidora de la ofuscación. Sirve para probar
+/// el descargador sin red: saludo, nombre, estado, hashset, cola (un QUEUERANKING antes de aceptar) y bloques en trozos de 10 KiB.
+/// </summary>
+sealed class FakeUploader : IAsyncDisposable
+{
+    private readonly TcpListener listener = new(IPAddress.Loopback, 0);
+    private readonly byte[] data;
+    private readonly Ed2kHashSet hashes;
+    private readonly Task loop;
+    public byte[] UserHash { get; } = Mula.Ed2k.Tcp.UserHash.New();
+    public bool RequireObfuscation { get; init; }
+    public bool SawObfuscation { get; private set; }
+    public int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
+
+    public FakeUploader(byte[] data)
+    {
+        this.data = data;
+        hashes = Ed2kHash.Compute(data);
+        listener.Start();
+        loop = Task.Run(ServeAsync);
+    }
+
+    public Ed2kFileLink Link => new("prueba.bin", data.Length, hashes.FileHash);
+
+    private async Task ServeAsync()
+    {
+        using var client = await listener.AcceptTcpClientAsync();
+        var s = client.GetStream();
+        Rc4? send = null, recv = null;
+
+        var first = new byte[1];
+        await s.ReadExactlyAsync(first);
+        byte[]? pending = null;
+        if (first[0] is not (Ed2kOp.EdonkeyProt or Ed2kOp.EmuleProt))
+        {
+            SawObfuscation = true;
+            var rkp = new byte[4];
+            await s.ReadExactlyAsync(rkp);
+            recv = new Rc4(Key(34, rkp), true);
+            send = new Rc4(Key(203, rkp), true);
+            var head = await Read(7);
+            if (BinaryPrimitives.ReadUInt32LittleEndian(head) != Ed2kConnection.MagicSync) throw new IOException("magia mal");
+            if (head[6] > 0) await Read(head[6]);
+            var answer = new byte[6];
+            BinaryPrimitives.WriteUInt32LittleEndian(answer, Ed2kConnection.MagicSync);
+            send.Apply(answer);
+            await s.WriteAsync(answer);
+        }
+        else if (RequireObfuscation) return;
+        else pending = first;
+
+        while (true)
+        {
+            byte[] h;
+            if (pending is not null) { h = [pending[0], .. await Read(5)]; pending = null; }
+            else
+            {
+                try { h = await Read(6); }
+                catch (EndOfStreamException) { return; }
+            }
+            int size = (int)BinaryPrimitives.ReadUInt32LittleEndian(h.AsSpan(1));
+            byte op = h[5];
+            var payload = await Read(size - 1);
+            byte[] fileHash = hashes.FileHash;
+            switch (op)
+            {
+                case Ed2kOp.Hello:
+                    await Send(Ed2kOp.EdonkeyProt, Ed2kOp.HelloAnswer, Ed2kHello.Mine(UserHash, "falso").Encode(isHello: false));
+                    break;
+                case Ed2kOp.RequestFileName:
+                    var name = System.Text.Encoding.UTF8.GetBytes("prueba.bin");
+                    await Send(Ed2kOp.EdonkeyProt, Ed2kOp.ReqFileNameAnswer, [.. fileHash, (byte)name.Length, 0, .. name]);
+                    break;
+                case Ed2kOp.SetReqFileId:
+                    await Send(Ed2kOp.EdonkeyProt, Ed2kOp.FileStatus, [.. fileHash, 0, 0]);
+                    break;
+                case Ed2kOp.HashSetRequest:
+                    await Send(Ed2kOp.EdonkeyProt, Ed2kOp.HashSetAnswer, KadWire.Build(w =>
+                    {
+                        w.Write(fileHash);
+                        w.Write((ushort)hashes.PartHashes.Count);
+                        foreach (var p in hashes.PartHashes) w.Write(p);
+                    }));
+                    break;
+                case Ed2kOp.StartUploadReq:
+                    await Send(Ed2kOp.EmuleProt, Ed2kOp.QueueRanking, [3, 0, .. new byte[10]]);
+                    await Send(Ed2kOp.EdonkeyProt, Ed2kOp.AcceptUploadReq, []);
+                    break;
+                case Ed2kOp.RequestParts:
+                    for (int i = 0; i < 3; i++)
+                    {
+                        uint start = BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(16 + 4 * i));
+                        uint end = BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(28 + 4 * i));
+                        for (uint at = start; at < end; at += 10240)
+                        {
+                            uint stop = Math.Min(at + 10240, end);
+                            await Send(Ed2kOp.EdonkeyProt, Ed2kOp.SendingPart, KadWire.Build(w =>
+                            {
+                                w.Write(fileHash); w.Write(at); w.Write(stop); w.Write(data, (int)at, (int)(stop - at));
+                            }));
+                        }
+                    }
+                    break;
+                case Ed2kOp.CancelTransfer:
+                    return;
+            }
+        }
+
+        async Task<byte[]> Read(int n)
+        {
+            var b = new byte[n];
+            await s.ReadExactlyAsync(b);
+            recv?.Apply(b);
+            return b;
+        }
+
+        async Task Send(byte prot, byte op, byte[] body)
+        {
+            var b = new byte[6 + body.Length];
+            b[0] = prot;
+            BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(1), (uint)body.Length + 1);
+            b[5] = op;
+            body.CopyTo(b, 6);
+            send?.Apply(b);
+            await s.WriteAsync(b);
+        }
+    }
+
+    private byte[] Key(byte magic, byte[] rkp) => MD5.HashData([.. UserHash, magic, .. rkp]);
+
+    public async ValueTask DisposeAsync()
+    {
+        listener.Stop();
+        try { await loop.WaitAsync(TimeSpan.FromSeconds(2)); } catch (Exception) { }
+    }
+}
