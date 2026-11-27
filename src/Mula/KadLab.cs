@@ -12,6 +12,8 @@ static class KadLab
 
           mula kad bootstrap [--nodes <nodes.dat>] [--n 30] [--espera 6] [--puerto 0]
                                pide contactos a nodos Kad reales (KADEMLIA2_BOOTSTRAP)
+          mula kad bajar <ed2k://…> [--fuente ip:puerto[@hash]]… [--conexiones 8] [--sin-kad] [--dir <carpeta>]
+                               descarga con varias fuentes (Kad + las dadas), reanudable con Ctrl+C
           mula kad cercanos [<id hex>] [--nodes <nodes.dat>] [--doble] [--guardar <nodes.dat>]
                                busca los nodos más cercanos a un ID (aleatorio si no se da);
                                --doble lo repite desde otro nodo para comprobar que convergen
@@ -29,7 +31,7 @@ static class KadLab
     public static async Task<int> RunAsync(IReadOnlyList<string> args, string? profile)
     {
         string sub = args.Count > 1 ? args[1] : "";
-        var opts = Options(args.Skip(2).ToList(), out var positional);
+        var opts = Options(args.Skip(2).ToList(), out var positional, out var sources);
         switch (sub)
         {
             case "hash":
@@ -61,9 +63,9 @@ static class KadLab
             case "fuentes":
                 if (positional.Count == 0) { Console.Error.WriteLine("Uso: mula kad fuentes <ed2k://…> [--espera 8]"); return 2; }
                 return await SourcesAsync(NodesPath(opts.GetValueOrDefault("nodes"), profile), (Ed2kFileLink)Ed2kLink.Parse(positional[0]), Seconds(opts, 8));
-            case "descargar":
-                if (positional.Count == 0) { Console.Error.WriteLine("Uso: mula kad descargar <ed2k://…> [--fuente ip:puerto] [--partes N] [--salida <ruta>] [--cola 60]"); return 2; }
-                return await DownloadAsync(opts, profile, (Ed2kFileLink)Ed2kLink.Parse(positional[0]));
+            case "bajar":
+                if (positional.Count == 0) { Console.Error.WriteLine("Uso: mula kad bajar <ed2k://…> [--fuente ip:puerto[@hash]]… [--conexiones 8] [--sin-kad] [--dir <carpeta>]"); return 2; }
+                return await GetAsync(opts, profile, (Ed2kFileLink)Ed2kLink.Parse(positional[0]), sources);
             case "cercanos":
                 return await ClosestAsync(NodesPath(opts.GetValueOrDefault("nodes"), profile), positional.FirstOrDefault(),
                     opts.ContainsKey("doble"),opts.GetValueOrDefault("guardar"), int.Parse(opts.GetValueOrDefault("puerto") ?? "0"));
@@ -243,45 +245,62 @@ static class KadLab
         return sources.Count > 0 ? 0 : 1;
     }
 
-    // Fase 4: descarga por TCP de una fuente, sin amuled. Sin --fuente busca fuentes directas en Kad y prueba una a una.
-    private static async Task<int> DownloadAsync(Dictionary<string, string> opts, string? profile, Ed2kFileLink link)
+    // Fase 5: descarga con varias fuentes a la vez, reanudable. Las fuentes salen de Kad y de --fuente ip:puerto[@hash].
+    private static async Task<int> GetAsync(Dictionary<string, string> opts, string? profile, Ed2kFileLink link, IReadOnlyList<string> manual)
     {
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var hash = Mula.Ed2k.Tcp.UserHash.LoadOrCreate(Path.Combine(home, ".mula", "userhash"));
-        int? parts = opts.TryGetValue("partes", out var p) ? int.Parse(p) : null;
-        string output = opts.GetValueOrDefault("salida") ?? Path.Combine(Environment.CurrentDirectory, link.Name + ".part");
-        var queue = TimeSpan.FromSeconds(double.Parse(opts.GetValueOrDefault("cola") ?? "60", System.Globalization.CultureInfo.InvariantCulture));
-        var downloader = new Mula.Ed2k.Tcp.Ed2kDownloader(hash) { Log = m => Console.WriteLine("  " + m) };
+        string temp = opts.GetValueOrDefault("temp") ?? Path.Combine(home, ".mula", "temp");
+        string done = opts.GetValueOrDefault("dir") ?? Path.Combine(home, ".mula", "completos");
+        bool useKad = !opts.ContainsKey("sin-kad");
+
+        await using var file = await Mula.Ed2k.Download.PartFile.OpenAsync(link, temp);
         Console.WriteLine($"Archivo: {link.Name} · {DownloadSize((ulong)link.Size)} · {link.HashHex}");
-        Console.WriteLine($"Mi hash de usuario: {Convert.ToHexString(hash)} · salida: {output}");
+        Console.WriteLine($"Temporal: {file.DataPath} · ya hecho {file.BytesDone * 100.0 / link.Size:0.0}% ({file.DoneParts}/{file.PartCount} partes)");
 
-        var sources = new List<Mula.Ed2k.Tcp.Ed2kSource>();
-        if (opts.GetValueOrDefault("fuente") is { } given)
-            sources.Add(new(System.Net.IPEndPoint.Parse(given), opts.TryGetValue("hash", out var h) ? Convert.FromHexString(h) : null, (byte)(opts.ContainsKey("hash") ? 1 : 0)));
-        else
+        KadNode? node = useKad ? await ReadyNodeAsync(NodesPath(opts.GetValueOrDefault("nodes"), profile)) : null;
+        try
         {
-            using var node = await ReadyNodeAsync(NodesPath(opts.GetValueOrDefault("nodes"), profile));
-            var (found, report) = await node.FindSourcesAsync(link.Hash, (ulong)link.Size, Seconds(opts, 8));
-            Console.WriteLine($"Kad: {found.Count} fuentes ({found.Count(s => s.Direct)} directas) de {report.NodesAnswered} nodos");
-            sources.AddRange(found.Where(s => s.Direct).Select(s => new Mula.Ed2k.Tcp.Ed2kSource(new(s.Address!, s.TcpPort), s.UserHash, s.CryptOptions)));
-        }
+            var download = new Mula.Ed2k.Download.Ed2kDownload(file, hash, node)
+            {
+                MaxConnections = int.Parse(opts.GetValueOrDefault("conexiones") ?? "8"),
+                QueueWait = TimeSpan.FromSeconds(double.Parse(opts.GetValueOrDefault("cola") ?? "120", System.Globalization.CultureInfo.InvariantCulture)),
+                Log = m => Console.WriteLine($"  {DateTime.Now:HH:mm:ss} {m}"),
+            };
+            foreach (var m in manual)
+            {
+                var parts = m.Split('@');
+                byte[]? user = parts.Length > 1 ? Convert.FromHexString(parts[1]) : null;
+                download.AddSource(new(System.Net.IPEndPoint.Parse(parts[0]), user, (byte)(user is null ? 0 : 1)));
+            }
 
-        foreach (var src in sources)
-        {
-            Console.WriteLine($"Fuente {src.EndPoint}{(src.CanObfuscate ? " (ofuscación disponible)" : "")}{(src.RequiresObfuscation ? " (la exige)" : "")}:");
-            try
+            using var stop = new CancellationTokenSource();
+            Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
+            if (opts.TryGetValue("max-segundos", out var limit)) stop.CancelAfter(TimeSpan.FromSeconds(double.Parse(limit, System.Globalization.CultureInfo.InvariantCulture)));
+            var watch = Stopwatch.StartNew();
+            var run = download.RunAsync(stop.Token);
+            while (!run.IsCompleted)
             {
-                var r = await downloader.DownloadAsync(src, link, output, parts, queue);
-                Console.WriteLine($"  Resultado: {r.Peer} · {(r.Obfuscated ? "ofuscado" : "en claro")} · {r.Parts.Count(x => x.Verified)}/{r.Parts.Count} partes verificadas · " +
-                    $"{r.Bytes / 1048576.0:0.0} MB a {r.Speed / 1024:0} KB/s{(r.FileVerified ? " · HASH ED2K DEL ARCHIVO CORRECTO" : "")}{(r.Stopped is { } s ? $" · parada: {s}" : "")}");
-                if (r.Parts.Count > 0 && r.Parts.All(x => x.Verified)) return 0;
+                await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(5)));
+                var s = download.Status();
+                Console.WriteLine($"  [{watch.Elapsed:mm\\:ss}] {s.Done * 100.0 / s.Size,5:0.0}%  {s.PartsDone}/{s.Parts} partes  {s.Speed / 1024,7:0} KB/s  " +
+                    $"fuentes {s.Sources}: {s.Downloading} bajando, {s.Queued} en cola, {s.Connecting} conectando, {s.Dead} descartadas");
             }
-            catch (Exception e) when (e is IOException or TimeoutException or System.Net.Sockets.SocketException or InvalidDataException or InvalidOperationException or OperationCanceledException)
+            bool complete;
+            try { complete = await run; }
+            catch (OperationCanceledException) { complete = false; }
+            if (!complete)
             {
-                Console.WriteLine($"  Falló: {e.Message}");
+                Console.WriteLine($"Parada. Estado guardado en {file.StatePath}: se reanuda con la misma orden.");
+                return 3;
             }
+            string final = await file.FinishAsync(done);
+            Console.WriteLine($"COMPLETO y verificado (hash ed2k correcto) en {watch.Elapsed.TotalSeconds:0} s → {final}");
+            foreach (var src in download.Sources.Where(x => x.Bytes > 0).OrderByDescending(x => x.Bytes))
+                Console.WriteLine($"  {src.Source.Key,-22} {src.Bytes / 1048576.0,8:0.0} MB  {src.Peer}");
+            return 0;
         }
-        return 1;
+        finally { node?.Dispose(); }
     }
 
     private static string NodesPath(string? explicitPath, string? profile)
@@ -291,13 +310,17 @@ static class KadLab
         return path;
     }
 
-    private static Dictionary<string, string> Options(List<string> args, out List<string> positional)
+    private static Dictionary<string, string> Options(List<string> args, out List<string> positional) => Options(args, out positional, out _);
+
+    private static Dictionary<string, string> Options(List<string> args, out List<string> positional, out List<string> sources)
     {
         var opts = new Dictionary<string, string>();
         positional = [];
+        sources = [];
         for (int i = 0; i < args.Count; i++)
         {
-            if (args[i] is "--doble" or "--enlaces") opts[args[i][2..]] = "1";
+            if (args[i] is "--doble" or "--enlaces" or "--sin-kad") opts[args[i][2..]] = "1";
+            else if (args[i] == "--fuente" && i + 1 < args.Count) sources.Add(args[++i]);
             else if (args[i].StartsWith("--") && i + 1 < args.Count) opts[args[i][2..]] = args[++i];
             else positional.Add(args[i]);
         }

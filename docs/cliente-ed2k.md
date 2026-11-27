@@ -45,7 +45,22 @@ Referencia: código de aMule 3.0.1 (`github.com/amule-org/amule`, etiqueta `3.0.
     - Ofuscado: archivo completo de 714,6 MB en 87 s (7,5 MB/s), 78/78 partes y **hash ed2k del archivo correcto**.
   - Prueba en Internet: con las fuentes de Kad, un aMule 2.3.3 desconocido nos dio hueco y la parte 1 de `debian-13.7.0-amd64-netinst.iso` llegó con el MD4 correcto (38 KB/s, el límite de esa persona). La fuente que exige ofuscación no acepta ni la conexión TCP: está apagada o detrás de un cortafuegos.
   - Pruebas locales: un subidor falso (`tests/Ed2k.Tests/FakeUploader.cs`) con la parte servidora de la ofuscación, cola y bloques de 10 KiB. Descarga completa en claro y ofuscada; 92 comprobaciones.
-  - Pendiente, pasa a la fase 5:
+- **Fase 5, motor hecho (27-11-2026); falta conectarlo a la interfaz.**
+  - Lo que incluye:
+    - `PartFile`: datos en `.part` y estado en `.part.json` (hashset, partes verificadas, bloques sueltos y bytes corruptos). Reanudable.
+    - `Ed2kSourceSession`: siempre tres bloques en vuelo, compresión zlib (`OP_COMPRESSEDPART`, ya anunciada en el saludo) y, ante una parte corrupta, cuelga y reconecta.
+    - `Ed2kDownload`: hasta 8 fuentes a la vez, búsqueda de fuentes en Kad cada 15 min (o al quedarse sin fuentes), reask TCP cada 10 min para no perder el puesto en colas ajenas, descarte de fuentes que fallan y **modo final** (en el último tramo, una fuente ociosa duplica bloques de otra más lenta).
+    - Orden `mula kad bajar <ed2k> [--fuente ip:puerto@hash]…`.
+  - Prueba real: 697,7 MB desde tres fuentes (la Ally por LAN con 602 MB, un aMule 3.2.0 de Internet con 95 MB y un aMule 2.3.3 con 1 MB), con picos de **24 MB/s**. Las 76 partes estaban verificadas a los 45 s y el hash final es correcto.
+  - Reanudación real: se cortó al 20 %, se relanzó con la misma orden y bajó solo lo que faltaba.
+  - Pruebas locales (101): varias fuentes con disponibilidad parcial y compresión, parte corrupta repetida, reanudación y modo final con una fuente muy lenta.
+  - Pendiente:
+    - Conectarlo a la vista Descargas de mula, en lugar de amuled.
+    - Límites de velocidad.
+    - Elegir primero las partes más raras.
+    - Intercambio de fuentes.
+    - Reask por UDP.
+- Pendiente de la fase 4 que se resolvió aquí: compresión. Sigue pendiente:
     - Compresión: no se anuncia (`DataCompVer = 0`), así que nadie nos manda OP_COMPRESSEDPART.
     - AICH: no se anuncia.
     - `REQUESTPARTS_I64`: escrito, pero sin probar con un archivo de más de 4 GB.

@@ -1,0 +1,235 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.IO.Compression;
+using System.Net;
+using Mula.Ed2k.Download;
+
+namespace Mula.Ed2k.Tcp;
+
+/// <summary>Una fuente: dónde está, su hash de usuario (para ofuscar) y sus opciones de cifrado (bit 0 soporta, 1 pide, 2 exige).</summary>
+public sealed record Ed2kSource(IPEndPoint EndPoint, byte[]? UserHash = null, byte CryptOptions = 0)
+{
+    public bool CanObfuscate => UserHash is { Length: 16 } && (CryptOptions & 0x01) != 0;
+    public bool RequiresObfuscation => (CryptOptions & 0x04) != 0;
+    public string Key => EndPoint.ToString();
+}
+
+public enum SourceOutcome { FileComplete, NothingNeeded, Queued, NoFile, Failed, Corrupt }
+
+public sealed record SourceResult(SourceOutcome Outcome, string Detail, string? Peer = null, uint? QueueRank = null, long Bytes = 0, int PartsVerified = 0, int PartsCorrupt = 0, bool Obfuscated = false);
+
+/// <summary>
+/// Sesión con una fuente (fase 4 y 5): HELLO → REQUESTFILENAME + SETREQFILEID → FILESTATUS → HASHSETREQUEST (si falta) →
+/// STARTUPLOADREQ → cola o ACCEPTUPLOADREQ → bloques. Los bloques salen del <see cref="PartFile"/> compartido con las demás
+/// fuentes; siempre hay hasta tres pedidos (REQUESTPARTS se repite con los tres pendientes: aMule ignora los duplicados).
+/// Entiende bloques normales y comprimidos con zlib.
+/// </summary>
+public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource source, string nick = "mula")
+{
+    public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(15);
+    public TimeSpan ReplyTimeout { get; init; } = TimeSpan.FromSeconds(30);
+    public Action<string>? Log { get; init; }
+    /// <summary>Se llama con cada trozo de datos recibido (para medir velocidad).</summary>
+    public Action<int>? OnData { get; init; }
+    public Action<PartCompletion>? OnPart { get; init; }
+
+    private sealed class Pending(BlockRange range)
+    {
+        public readonly BlockRange Range = range;
+        public long Received;
+        public MemoryStream? Packed;
+        public uint PackedSize;
+    }
+
+    public async Task<SourceResult> RunAsync(TimeSpan queueWait, CancellationToken token = default)
+    {
+        var link = file.Link;
+        bool large = link.Size > uint.MaxValue;
+        if (source.RequiresObfuscation && !source.CanObfuscate) return new(SourceOutcome.Failed, "exige ofuscación y no tenemos su hash de usuario");
+
+        await using var conn = await Ed2kConnection.ConnectAsync(source.EndPoint, source.CanObfuscate ? source.UserHash : null, ConnectTimeout, token);
+
+        await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.Hello, Ed2kHello.Mine(userHash, nick).Encode(isHello: true), token);
+        var peer = Ed2kHello.Parse((await WaitForAsync(conn, p => !p.IsEmule && p.Opcode == Ed2kOp.HelloAnswer, ReplyTimeout, token))!.Payload, isHello: false);
+        string who = $"{peer.Software}{(peer.Mod is { } m ? $" [{m}]" : "")}";
+        Log?.Invoke($"{source.Key}: {who}{(conn.Obfuscated ? ", ofuscado" : "")}");
+        SourceResult Result(SourceOutcome o, string detail, uint? rank = null, long bytes = 0, int ok = 0, int bad = 0) => new(o, detail, who, rank, bytes, ok, bad, conn.Obfuscated);
+
+        // Nombre y estado de partes.
+        await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.RequestFileName, link.Hash, token);
+        await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.SetReqFileId, link.Hash, token);
+        bool gotName = false;
+        bool[]? available = null;
+        while (!gotName || available is null)
+        {
+            var p = (await WaitForAsync(conn, p => !p.IsEmule && p.Opcode is Ed2kOp.ReqFileNameAnswer or Ed2kOp.FileStatus or Ed2kOp.FileReqAnsNoFile, ReplyTimeout, token))!;
+            if (p.Opcode == Ed2kOp.FileReqAnsNoFile) return Result(SourceOutcome.NoFile, "no tiene el archivo");
+            if (!p.Payload.AsSpan(0, 16).SequenceEqual(link.Hash)) continue;
+            if (p.Opcode == Ed2kOp.ReqFileNameAnswer) gotName = true;
+            else available = ParseStatus(p.Payload, file.PartCount);
+        }
+        if (!Enumerable.Range(0, file.PartCount).Any(i => available[i] && !file.IsPartDone(i)))
+            return Result(SourceOutcome.NothingNeeded, $"tiene {available.Count(x => x)}/{file.PartCount} partes y ninguna nos falta");
+
+        if (file.NeedsHashSet)
+        {
+            await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.HashSetRequest, link.Hash, token);
+            var hs = (await WaitForAsync(conn, p => !p.IsEmule && p.Opcode == Ed2kOp.HashSetAnswer, ReplyTimeout, token))!;
+            var hashes = Kad.KadWire.Parse(hs.Payload, r =>
+            {
+                r.ReadBytes(16);
+                int n = r.ReadUInt16();
+                return Enumerable.Range(0, n).Select(_ => r.ReadBytes(16)).ToList();
+            });
+            if (!file.TrySetHashSet(hashes)) return Result(SourceOutcome.Failed, "su hashset no corresponde al hash del archivo");
+        }
+
+        // Cola de subida.
+        await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.StartUploadReq, link.Hash, token);
+        uint? rank = null;
+        var waiting = Stopwatch.StartNew();
+        while (true)
+        {
+            var left = queueWait - waiting.Elapsed;
+            if (left <= TimeSpan.Zero) return Result(SourceOutcome.Queued, $"en su cola, puesto {rank?.ToString() ?? "?"}", rank);
+            // Un único plazo: cortar una lectura a medias desincronizaría el flujo (y el RC4).
+            var p = await WaitForAsync(conn, p => (!p.IsEmule && p.Opcode is Ed2kOp.AcceptUploadReq or Ed2kOp.QueueRank) || (p.IsEmule && p.Opcode == Ed2kOp.QueueRanking),
+                left, token, allowTimeout: true);
+            if (p is null) continue;
+            if (!p.IsEmule && p.Opcode == Ed2kOp.AcceptUploadReq) break;
+            rank = p.IsEmule ? BinaryPrimitives.ReadUInt16LittleEndian(p.Payload) : BinaryPrimitives.ReadUInt32LittleEndian(p.Payload);
+            Log?.Invoke($"{source.Key}: en cola, puesto {rank}");
+        }
+        Log?.Invoke($"{source.Key}: subida aceptada");
+
+        // Bloques.
+        var inFlight = new List<Pending>();
+        long bytes = 0;
+        int ok = 0, bad = 0;
+        try
+        {
+            while (true)
+            {
+                bool added = false;
+                while (inFlight.Count < 3 && file.Reserve(available) is { } next) { inFlight.Add(new Pending(next)); added = true; }
+                // Modo final: sin nada libre y sin nada en vuelo, ayudar con un bloque que baja otra fuente.
+                if (inFlight.Count == 0 && file.ReserveDuplicate(available, []) is { } dup) { inFlight.Add(new Pending(dup)); added = true; }
+                if (inFlight.Count == 0)
+                    return Result(file.IsComplete ? SourceOutcome.FileComplete : SourceOutcome.NothingNeeded, "no quedan bloques que pedirle", rank, bytes, ok, bad);
+                if (added) await RequestAsync(conn, link.Hash, inFlight, large, token);
+
+                var p = (await WaitForAsync(conn, p => p.IsEmule ? p.Opcode is Ed2kOp.SendingPartI64 or Ed2kOp.CompressedPart or Ed2kOp.CompressedPartI64
+                                                                 : p.Opcode is Ed2kOp.SendingPart or Ed2kOp.OutOfPartReqs or Ed2kOp.CancelTransfer, ReplyTimeout, token))!;
+                if (!p.IsEmule && p.Opcode is Ed2kOp.OutOfPartReqs or Ed2kOp.CancelTransfer)
+                    return Result(SourceOutcome.Queued, "cortó la subida", rank, bytes, ok, bad);
+                if (!p.Payload.AsSpan(0, 16).SequenceEqual(link.Hash)) continue;
+
+                Pending? done = p.Opcode is Ed2kOp.CompressedPart or Ed2kOp.CompressedPartI64 && p.IsEmule
+                    ? await OnCompressedAsync(p, inFlight, token)
+                    : await OnPlainAsync(p, inFlight, token);
+                if (done is null) continue;
+
+                bytes += done.Range.Length;
+                inFlight.Remove(done);
+                if (await file.CompleteBlockAsync(done.Range, token) is { } part)
+                {
+                    if (part.Verified) ok++; else bad++;
+                    OnPart?.Invoke(part);
+                    // aMule no vuelve a mandar en la misma sesión un bloque que ya mandó: hay que colgar y volver a conectar.
+                    if (!part.Verified) return Result(SourceOutcome.Corrupt, $"la parte {part.Part + 1} llegó corrupta", rank, bytes, ok, bad);
+                }
+            }
+        }
+        finally
+        {
+            foreach (var b in inFlight) file.Release(b.Range);
+            try { await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.CancelTransfer, [], CancellationToken.None); } catch (IOException) { } catch (ObjectDisposedException) { }
+        }
+    }
+
+    private async Task<Pending?> OnPlainAsync(Ed2kPacket p, List<Pending> inFlight, CancellationToken token)
+    {
+        bool wide = p.IsEmule && p.Opcode == Ed2kOp.SendingPartI64;
+        long start = wide ? (long)BinaryPrimitives.ReadUInt64LittleEndian(p.Payload.AsSpan(16)) : BinaryPrimitives.ReadUInt32LittleEndian(p.Payload.AsSpan(16));
+        long end = wide ? (long)BinaryPrimitives.ReadUInt64LittleEndian(p.Payload.AsSpan(24)) : BinaryPrimitives.ReadUInt32LittleEndian(p.Payload.AsSpan(20));
+        int offset = wide ? 32 : 24;
+        if (end <= start || p.Payload.Length - offset != end - start) throw new InvalidDataException("SENDINGPART con un tamaño que no cuadra.");
+        var block = inFlight.FirstOrDefault(b => start >= b.Range.Start && end <= b.Range.End);
+        if (block is null) return null;
+        await file.WriteAsync(start, p.Payload.AsMemory(offset), token);
+        OnData?.Invoke((int)(end - start));
+        block.Received += end - start;
+        return block.Received >= block.Range.Length ? block : null;
+    }
+
+    /// <summary>OP_COMPRESSEDPART: inicio del bloque, tamaño comprimido total y un trozo del flujo zlib del bloque entero.</summary>
+    private async Task<Pending?> OnCompressedAsync(Ed2kPacket p, List<Pending> inFlight, CancellationToken token)
+    {
+        bool wide = p.Opcode == Ed2kOp.CompressedPartI64;
+        long start = wide ? (long)BinaryPrimitives.ReadUInt64LittleEndian(p.Payload.AsSpan(16)) : BinaryPrimitives.ReadUInt32LittleEndian(p.Payload.AsSpan(16));
+        int at = wide ? 24 : 20;
+        uint packedSize = BinaryPrimitives.ReadUInt32LittleEndian(p.Payload.AsSpan(at));
+        var chunk = p.Payload.AsMemory(at + 4);
+        var block = inFlight.FirstOrDefault(b => b.Range.Start == start);
+        if (block is null) return null;
+        block.Packed ??= new MemoryStream();
+        block.PackedSize = packedSize;
+        block.Packed.Write(chunk.Span);
+        OnData?.Invoke(chunk.Length);
+        if (block.Packed.Length < packedSize) return null;
+        if (block.Packed.Length > packedSize) throw new InvalidDataException("Bloque comprimido más largo de lo anunciado.");
+
+        block.Packed.Position = 0;
+        using var z = new ZLibStream(block.Packed, CompressionMode.Decompress);
+        var plain = new byte[block.Range.Length];
+        int read = 0;
+        while (read < plain.Length && await z.ReadAsync(plain.AsMemory(read), token) is var n and > 0) read += n;
+        if (read != plain.Length) throw new InvalidDataException("El bloque comprimido no da el tamaño pedido.");
+        await file.WriteAsync(start, plain, token);
+        block.Received = block.Range.Length;
+        return block;
+    }
+
+    /// <summary>OP_FILESTATUS: hash, número de partes (0 = archivo completo) y un bit por parte.</summary>
+    public static bool[] ParseStatus(byte[] payload, int partCount)
+    {
+        int count = BinaryPrimitives.ReadUInt16LittleEndian(payload.AsSpan(16));
+        if (count == 0) return Enumerable.Repeat(true, partCount).ToArray();
+        if (count != partCount) throw new InvalidDataException($"FILESTATUS con {count} partes; esperaba {partCount}.");
+        var bits = payload[18..];
+        return Enumerable.Range(0, count).Select(i => (bits[i / 8] & (1 << (i % 8))) != 0).ToArray();
+    }
+
+    private static async Task RequestAsync(Ed2kConnection conn, byte[] hash, List<Pending> blocks, bool large, CancellationToken token)
+    {
+        // Siempre tres pares inicio/fin (fin exclusivo); los huecos van a cero.
+        var payload = Kad.KadWire.Build(w =>
+        {
+            w.Write(hash);
+            for (int i = 0; i < 3; i++) { long v = i < blocks.Count ? blocks[i].Range.Start : 0; if (large) w.Write((ulong)v); else w.Write((uint)v); }
+            for (int i = 0; i < 3; i++) { long v = i < blocks.Count ? blocks[i].Range.End : 0; if (large) w.Write((ulong)v); else w.Write((uint)v); }
+        });
+        if (large) await conn.SendAsync(Ed2kOp.EmuleProt, Ed2kOp.RequestPartsI64, payload, token);
+        else await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.RequestParts, payload, token);
+    }
+
+    /// <summary>Lee paquetes hasta que llega uno que cumple la condición; los demás (EMULEINFO, comentarios…) se ignoran.</summary>
+    private static async Task<Ed2kPacket?> WaitForAsync(Ed2kConnection conn, Func<Ed2kPacket, bool> match, TimeSpan timeout, CancellationToken token, bool allowTimeout = false)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+        limit.CancelAfter(timeout);
+        try
+        {
+            while (true)
+            {
+                var p = await conn.ReceiveAsync(limit.Token);
+                if (match(p)) return p;
+            }
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            if (allowTimeout) return null;
+            throw new TimeoutException("La fuente dejó de contestar.");
+        }
+    }
+}

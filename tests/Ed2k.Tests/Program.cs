@@ -250,27 +250,96 @@ Check(helloBytes[0] == 16 && helloBack.UserHash.SequenceEqual(me) && helloBack.N
 Check(helloBack.Software == "aMule 3.0.1" && helloBack.SupportsCrypt && !helloBack.RequiresCrypt && helloBack.SupportsLargeFiles, "HELLO: versión y banderas");
 
 // FILESTATUS.
-Check(Mula.Ed2k.Tcp.Ed2kDownloader.ParseStatus([.. new byte[16], 0, 0], 5).All(x => x), "FILESTATUS con 0 partes = completo");
-Check(Mula.Ed2k.Tcp.Ed2kDownloader.ParseStatus([.. new byte[16], 10, 0, 0b0000_0101, 0b10], 10) is [true, false, true, false, false, false, false, false, false, true], "FILESTATUS: un bit por parte");
+Check(Mula.Ed2k.Tcp.Ed2kSourceSession.ParseStatus([.. new byte[16], 0, 0], 5).All(x => x), "FILESTATUS con 0 partes = completo");
+Check(Mula.Ed2k.Tcp.Ed2kSourceSession.ParseStatus([.. new byte[16], 10, 0, 0b0000_0101, 0b10], 10) is [true, false, true, false, false, false, false, false, false, true], "FILESTATUS: un bit por parte");
 
-// Descarga completa contra un subidor falso, en claro y ofuscada (con QUEUERANKING antes de aceptar).
+// Una fuente, en claro y ofuscada: sesión directa sobre un PartFile.
 var content = new byte[Ed2kHash.PartSize + 777_777];
 new Random(7).NextBytes(content);
-foreach (bool obfuscate in new[] { false, true })
+string tempRoot = Path.Combine(Path.GetTempPath(), $"mula-test-{Guid.NewGuid():N}");
+try
 {
-    await using var fake = new FakeUploader(content) { RequireObfuscation = obfuscate };
-    string outFile = Path.Combine(Path.GetTempPath(), $"mula-test-{Guid.NewGuid():N}.part");
-    try
+    foreach (bool obfuscate in new[] { false, true })
     {
-        var dl = new Mula.Ed2k.Tcp.Ed2kDownloader(me) { ReplyTimeout = TimeSpan.FromSeconds(5) };
-        var src = new Mula.Ed2k.Tcp.Ed2kSource(new IPEndPoint(IPAddress.Loopback, fake.Port), obfuscate ? fake.UserHash : null, (byte)(obfuscate ? 0x07 : 0));
-        var rep = await dl.DownloadAsync(src, fake.Link, outFile, null, TimeSpan.FromSeconds(5));
         string mode = obfuscate ? "ofuscada" : "en claro";
-        Check(rep.Stopped is null && rep.Parts.Count == 2 && rep.Parts.All(x => x.Verified), $"descarga {mode}: 2 partes verificadas ({rep.Stopped})");
-        Check(rep.FileVerified && rep.QueueRank == 3 && rep.Obfuscated == obfuscate && fake.SawObfuscation == obfuscate, $"descarga {mode}: hash del archivo, puesto en cola y modo");
-        Check(File.ReadAllBytes(outFile).SequenceEqual(content), $"descarga {mode}: bytes idénticos");
+        await using var fake = new FakeUploader(content) { RequireObfuscation = obfuscate };
+        await using var pf = await Mula.Ed2k.Download.PartFile.OpenAsync(fake.Link, Path.Combine(tempRoot, mode));
+        var session = new Mula.Ed2k.Tcp.Ed2kSourceSession(me, pf, fake.Source(obfuscate)) { ReplyTimeout = TimeSpan.FromSeconds(5) };
+        var sres1 = await session.RunAsync(TimeSpan.FromSeconds(5));
+        Check(sres1 is { Outcome: Mula.Ed2k.Tcp.SourceOutcome.FileComplete, PartsVerified: 2, PartsCorrupt: 0 } && sres1.Obfuscated == obfuscate && fake.SawObfuscation == obfuscate,
+            $"sesión {mode}: 2 partes verificadas ({sres1.Outcome}: {sres1.Detail})");
+        string final = await pf.FinishAsync(Path.Combine(tempRoot, mode, "completos"));
+        Check(File.ReadAllBytes(final).SequenceEqual(content) && !File.Exists(pf.StatePath), $"sesión {mode}: archivo final idéntico y sin estado");
     }
-    finally { File.Delete(outFile); }
+
+    // ===================== Fase 5 =====================
+    var big = new byte[3 * Ed2kHash.PartSize + 123_456];
+    new Random(11).NextBytes(big);
+
+    async Task<(bool Done, Mula.Ed2k.Download.Ed2kDownload Dl, Mula.Ed2k.Download.PartFile Pf)> Run(string name, TimeSpan limit, params Mula.Ed2k.Tcp.Ed2kSource[] srcs)
+    {
+        var pf = await Mula.Ed2k.Download.PartFile.OpenAsync(new Ed2kFileLink("prueba.bin", big.Length, Ed2kHash.Compute(big).FileHash), Path.Combine(tempRoot, name));
+        var dl = new Mula.Ed2k.Download.Ed2kDownload(pf, me) { ReplyTimeout = TimeSpan.FromSeconds(5), QueueWait = TimeSpan.FromSeconds(5) };
+        foreach (var s in srcs) dl.AddSource(s);
+        using var cts = new CancellationTokenSource(limit);
+        try { return (await dl.RunAsync(cts.Token), dl, pf); }
+        catch (OperationCanceledException) { return (false, dl, pf); }
+    }
+
+    // Varias fuentes a la vez: una solo tiene la parte 1; la otra, todo y comprimido. Las dos deben aportar.
+    {
+        await using var onlyFirst = new FakeUploader(big) { Available = [true, false, false, false], DelayPerPacket = TimeSpan.FromMilliseconds(2) };
+        await using var all = new FakeUploader(big) { Compress = true, DelayPerPacket = TimeSpan.FromMilliseconds(2) };
+        var (done, dl, pf) = await Run("varias", TimeSpan.FromSeconds(60), onlyFirst.Source(), all.Source(obfuscate: true));
+        Check(done && pf.IsComplete, "varias fuentes: completa");
+        Check(onlyFirst.BytesSent > 0 && all.BytesSent > 0, $"varias fuentes: aportan las dos ({onlyFirst.BytesSent / 1024} KiB y {all.BytesSent / 1024} KiB)");
+        Check(all.BytesSent + onlyFirst.BytesSent < big.Length * 1.1, "varias fuentes: sin bajar dos veces lo mismo");
+        string final = await pf.FinishAsync(Path.Combine(tempRoot, "varias", "completos"));
+        Check(File.ReadAllBytes(final).SequenceEqual(big), "varias fuentes con compresión: bytes idénticos");
+        await pf.DisposeAsync();
+    }
+
+    // Modo final: una fuente muy lenta no debe retrasar el final si la rápida ya no tiene nada libre.
+    {
+        await using var fast = new FakeUploader(big);
+        await using var slow = new FakeUploader(big) { DelayPerPacket = TimeSpan.FromMilliseconds(400) };
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var (done, _, pf) = await Run("final", TimeSpan.FromSeconds(60), slow.Source(), fast.Source());
+        Check(done && clock.Elapsed < TimeSpan.FromSeconds(20), $"modo final: termina sin esperar a la lenta ({clock.Elapsed.TotalSeconds:0.0} s, lenta {slow.BytesSent / 1024} KiB)");
+        string final = await pf.FinishAsync(Path.Combine(tempRoot, "final", "completos"));
+        Check(File.ReadAllBytes(final).SequenceEqual(big), "modo final: archivo correcto");
+        await pf.DisposeAsync();
+    }
+
+    // Parte corrupta: se detecta con MD4, se descarta y se vuelve a pedir.
+    {
+        await using var liar = new FakeUploader(big) { CorruptPart = 2 };
+        var (done, _, pf) = await Run("corrupta", TimeSpan.FromSeconds(60), liar.Source());
+        Check(done && pf.CorruptedBytes == Ed2kHash.PartSize, $"parte corrupta detectada y repetida ({pf.CorruptedBytes} bytes descartados)");
+        string final = await pf.FinishAsync(Path.Combine(tempRoot, "corrupta", "completos"));
+        Check(File.ReadAllBytes(final).SequenceEqual(big), "tras la parte corrupta, archivo correcto");
+        await pf.DisposeAsync();
+    }
+
+    // Reanudar: se corta a medias, se vuelve a abrir y termina pidiendo solo lo que falta.
+    {
+        await using var slow = new FakeUploader(big) { DelayPerPacket = TimeSpan.FromMilliseconds(8) };
+        var (first, _, pf1) = await Run("reanudar", TimeSpan.FromSeconds(4), slow.Source());
+        long before = pf1.BytesDone;
+        await pf1.DisposeAsync();
+        long sentFirst = slow.BytesSent;
+        Check(!first && before > 0 && before < big.Length, $"reanudar: primera tanda a medias ({before * 100 / big.Length}%)");
+        await using var fast = new FakeUploader(big);
+        var (second, _, pf2) = await Run("reanudar", TimeSpan.FromSeconds(60), fast.Source());
+        Check(second && fast.BytesSent <= big.Length - before + 3 * Mula.Ed2k.Tcp.Ed2kOp.BlockSize, $"reanudar: la segunda tanda solo pide lo que falta ({fast.BytesSent / 1024} KiB)");
+        string final = await pf2.FinishAsync(Path.Combine(tempRoot, "reanudar", "completos"));
+        Check(File.ReadAllBytes(final).SequenceEqual(big), "reanudar: archivo correcto");
+        await pf2.DisposeAsync();
+    }
+}
+finally
+{
+    try { Directory.Delete(tempRoot, recursive: true); } catch (IOException) { }
 }
 
 Console.WriteLine(failures == 0 ? $"OK: {passed} comprobaciones." : $"{failures} fallo(s), {passed} bien.");

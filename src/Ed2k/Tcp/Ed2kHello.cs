@@ -28,7 +28,7 @@ public sealed record Ed2kHello(byte[] UserHash, uint ClientId, ushort Port, IRea
     }
 
     /// <summary>
-    /// Nuestro saludo. Anunciamos solo lo que implementamos: sin compresión, sin intercambio de fuentes, sin AICH ni UDP;
+    /// Nuestro saludo. Anunciamos solo lo que implementamos: compresión de datos sí; sin intercambio de fuentes, sin AICH ni UDP;
     /// archivos grandes y ofuscación (como cliente) sí. ID 0: el otro usará la IP desde la que conectamos.
     /// </summary>
     public static Ed2kHello Mine(byte[] userHash, string nick, ushort tcpPort = 0) => new(userHash, 0, tcpPort,
@@ -38,8 +38,8 @@ public sealed record Ed2kHello(byte[] UserHash, uint ClientId, ushort Port, IRea
         Ed2kTag.Integer(Ed2kClientTag.EmuleUdpPorts, 0),
         // Compatible con aMule 3.0.1 (SO_AMULE = 3); el nombre real va en ModVersion.
         Ed2kTag.Integer(Ed2kClientTag.EmuleVersion, (3u << 24) | (3u << 17) | (0u << 10) | (1u << 7)),
-        // Misc1: unicode (bit 28) y «no ver compartidos» (bit 2).
-        Ed2kTag.Integer(Ed2kClientTag.EmuleMiscOptions1, (1u << 28) | (1u << 2)),
+        // Misc1: unicode (bit 28), compresión de datos v1 (bits 20-23) y «no ver compartidos» (bit 2).
+        Ed2kTag.Integer(Ed2kClientTag.EmuleMiscOptions1, (1u << 28) | (1u << 20) | (1u << 2)),
         // Misc2: archivos grandes (bit 4) y soporta ofuscación (bit 7).
         Ed2kTag.Integer(Ed2kClientTag.EmuleMiscOptions2, (1u << 4) | (1u << 7)),
         Ed2kTag.String(Ed2kClientTag.ModVersion, "mula"),
