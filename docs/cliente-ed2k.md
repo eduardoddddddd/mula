@@ -60,6 +60,19 @@ Referencia: código de aMule 3.0.1 (`github.com/amule-org/amule`, etiqueta `3.0.
     - Elegir primero las partes más raras.
     - Intercambio de fuentes.
     - Reask por UDP.
+- **Producto único (27-11-2026).** mula ya no necesita aMule:
+  - `mula servicio` (`src/Mula/OwnEngine.cs`) es el motor:
+    - Kad con ID fijo y `nodes.dat` propio. Semilla incorporada para el primer arranque.
+    - Cola persistente en `descargas.json`.
+    - Un servidor EC en 127.0.0.1:60780 con la parte del protocolo que usa la interfaz: autenticación, estado, cola, añadir, pausar, reanudar, cancelar, limpiar, búsqueda Kad, registro y preferencias.
+  - `mula` arranca y usa ese motor por defecto (perfil `~/.mula/motor`). `--amule` vuelve al amuled de aMule Modern como salida de emergencia.
+  - En modo propio la interfaz oculta Servidores y Compartidos, y busca siempre en Kad.
+  - Probado en rogg14:
+    - `iniciar` y `estado`: Kad conectado con 17 de 30 semillas.
+    - `buscar debian netinst`: 43 resultados.
+    - `add` de la netinst: baja de Internet a unos 300 KB/s.
+    - `parar` e `iniciar`: la cola sigue desde el 2,1 %.
+    - Interfaz real capturada en pseudoconsola: «ubuntu iso» da 332 resultados en vivo y la descarga aparece en la vista Descargas.
 - Pendiente de la fase 4 que se resolvió aquí: compresión. Sigue pendiente:
     - Compresión: no se anuncia (`DataCompVer = 0`), así que nadie nos manda OP_COMPRESSEDPART.
     - AICH: no se anuncia.

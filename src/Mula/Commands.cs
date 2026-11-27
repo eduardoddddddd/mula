@@ -28,7 +28,7 @@ sealed partial class App
         new("importar", "[url | ruta]", "Importar server.met o lista de texto", ImportAsync),
         new("limites", "[bajada subida]", "Ver o fijar límites en KiB/s (0 = sin límite)", LimitsAsync),
         new("recargar", "", "Releer las carpetas compartidas", _ => Run("Recargando compartidos…", async c => { await c.ReloadSharedFilesAsync(life.Token); return "Compartidos recargados."; })),
-        new("motor", "[iniciar | parar | estado]", "Arrancar, parar o ver el motor amuled", MotorAsync),
+        new("motor", "[iniciar | parar | estado]", "Arrancar, parar o ver el motor", MotorAsync),
         new("carpetas", "", "Ver dónde se guardan las descargas (las de aMule Modern)", _ =>
         {
             Say($"Completas: {engine.IncomingPath} · Temporales: {engine.TempPath}", Tone.Info);
@@ -168,6 +168,7 @@ sealed partial class App
 
     private async Task SearchAsync(string text, string kind)
     {
+        if (engine.IsOwn) kind = "kad"; // el motor propio solo busca en Kad
         await Run($"Buscando «{text}»…", async c =>
         {
             await c.StartSearchAsync(text, global: kind == "global", kad: kind == "kad", token: life.Token);
@@ -339,7 +340,7 @@ sealed partial class App
             case "parar" or "stop" or "detener":
                 if (engine.Client is null) { Say("El motor no está conectado.", Tone.Info); return; }
                 string warning = guiRunning ? " aMule Modern está abierto y lo verá como una caída." : "";
-                Ask($"¿Parar amuled? Las descargas se detienen hasta que lo vuelvas a arrancar.{warning}", async () =>
+                Ask($"¿Parar el motor? Las descargas se detienen hasta que lo vuelvas a arrancar.{warning}", async () =>
                 {
                     Say("Parando el motor…", Tone.Info);
                     Render();
@@ -356,7 +357,7 @@ sealed partial class App
                 });
                 return;
             default:
-                string state = engine.Client is not null ? $"conectado, aMule {engine.Version}" : engine.PortInUse() ? "puerto ocupado, sin respuesta" : "parado";
+                string state = engine.Client is not null ? $"conectado, {engine.DisplayName}" : engine.PortInUse() ? "puerto ocupado, sin respuesta" : "parado";
                 Say($"Motor {state} · EC 127.0.0.1:{engine.Port} · perfil {engine.ProfilePath}", Tone.Info);
                 return;
         }

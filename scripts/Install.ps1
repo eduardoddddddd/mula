@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 
 Get-Process mula -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Prefix*" } | ForEach-Object {
-    throw "mula está abierto ($($_.Id)). Ciérralo antes de instalar."
+    throw "mula está en marcha ($($_.Id)). Cierra la interfaz y para el motor (mula parar) antes de instalar."
 }
 dotnet publish (Join-Path $root 'src\Mula\Mula.csproj') -c Release -r win-x64 --self-contained false `
     -p:PublishSingleFile=true -p:DebugType=none -o $Prefix --nologo -v q

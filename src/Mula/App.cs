@@ -9,7 +9,10 @@ enum Tone { Info, Ok, Warn, Error }
 
 sealed partial class App(Engine engine, bool autoStart)
 {
-    private static readonly View[] Tabs = [View.Descargas, View.Buscar, View.Servidores, View.Compartidos, View.Registro];
+    // El motor propio solo usa Kad y aún no comparte: sin pestañas de Servidores ni Compartidos.
+    private readonly View[] Tabs = engine.IsOwn
+        ? [View.Descargas, View.Buscar, View.Registro]
+        : [View.Descargas, View.Buscar, View.Servidores, View.Compartidos, View.Registro];
     private readonly Terminal term = new();
     private readonly Channel<TermEvent> events = Channel.CreateUnbounded<TermEvent>();
     private readonly CancellationTokenSource life = new();
@@ -21,7 +24,7 @@ sealed partial class App(Engine engine, bool autoStart)
     private readonly Dictionary<string, double> averages = [];
     private readonly SearchStore searches = new(SearchStore.DefaultPath());
     private IReadOnlyList<SearchResult> results => searches.Current?.Results ?? [];
-    private string lastKind = "servidor";
+    private string lastKind = engine.IsOwn ? "kad" : "servidor";
     private IReadOnlyList<ServerItem> servers = [];
     private IReadOnlyList<SharedFile> shared = [];
     private string[] log = [];
@@ -137,7 +140,7 @@ sealed partial class App(Engine engine, bool autoStart)
         {
             if (await engine.TryConnectAsync(life.Token))
             {
-                Say($"Conectado a aMule {engine.Version} (EC 127.0.0.1:{engine.Port}).", Tone.Ok);
+                Say($"Conectado al {engine.DisplayName} (EC 127.0.0.1:{engine.Port}).", Tone.Ok);
                 await RefreshAsync();
                 return;
             }
@@ -158,12 +161,12 @@ sealed partial class App(Engine engine, bool autoStart)
 
     private async Task StartEngineAsync()
     {
-        Say("Arrancando amuled… (restaura servidores y cola del perfil)", Tone.Info);
+        Say(engine.IsOwn ? "Arrancando el motor propio… (recupera su cola y arranca Kad)" : "Arrancando amuled… (restaura servidores y cola del perfil)", Tone.Info);
         Render();
         try
         {
             await engine.StartAsync(life.Token);
-            Say($"Motor en marcha (aMule {engine.Version}). Seguirá activo aunque cierres mula o la sesión SSH.", Tone.Ok);
+            Say($"Motor en marcha ({engine.DisplayName}). Seguirá activo aunque cierres mula o la sesión SSH.", Tone.Ok);
             await RefreshAsync();
         }
         catch (Exception ex) when (ex is not OperationCanceledException) { Say(ex.Message, Tone.Error); }
@@ -171,7 +174,7 @@ sealed partial class App(Engine engine, bool autoStart)
 
     private async Task RefreshAsync()
     {
-        guiRunning = Engine.GuiRunning;
+        guiRunning = !engine.IsOwn && Engine.GuiRunning;
         if (engine.Client is not { } client)
         {
             if (DateTime.UtcNow - lastConnectAttempt > TimeSpan.FromSeconds(5)) await ConnectAsync();

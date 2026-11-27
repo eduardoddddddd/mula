@@ -173,7 +173,7 @@ public sealed class KadNode : IDisposable
     /// Búsqueda por palabra: localiza los nodos responsables de la palabra más larga, les manda SEARCH_KEY_REQ
     /// (con el resto de palabras como filtro) y junta los resultados durante <paramref name="collect"/>.
     /// </summary>
-    public async Task<(IReadOnlyList<KadFileResult> Files, KadSearchReport Report)> SearchKeywordAsync(string query, TimeSpan collect, int nodes = 12, CancellationToken token = default)
+    public async Task<(IReadOnlyList<KadFileResult> Files, KadSearchReport Report)> SearchKeywordAsync(string query, TimeSpan collect, int nodes = 12, CancellationToken token = default, Action<KadFileResult>? onFile = null)
     {
         var (keyword, rest) = KadKeyword.Choose(KadKeyword.Words(query));
         var target = KadKeyword.Hash(keyword);
@@ -184,9 +184,11 @@ public sealed class KadNode : IDisposable
             if (KadFileResult.From(answer, tags) is not { } f) return;
             // Filtro local también: un nodo puede ignorar el filtro y mandarnos de todo.
             if (rest.Any(w => !f.Name.Contains(w, StringComparison.OrdinalIgnoreCase)) || !f.Name.Contains(keyword, StringComparison.OrdinalIgnoreCase)) return;
-            files[f.HashHex] = files.TryGetValue(f.HashHex, out var seen)
+            var merged = files.TryGetValue(f.HashHex, out var seen)
                 ? seen with { Sources = Math.Max(seen.Sources, f.Sources), Nodes = seen.Nodes + 1 }
                 : f;
+            files[f.HashHex] = merged;
+            onFile?.Invoke(merged);
         }, token);
         return (files.Values.OrderByDescending(f => f.Sources).ThenByDescending(f => f.Nodes).ToList(), report);
     }

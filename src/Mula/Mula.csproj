@@ -3,10 +3,14 @@
     <OutputType>Exe</OutputType>
     <AssemblyName>mula</AssemblyName>
     <RootNamespace>Mula</RootNamespace>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Amule\Amule.csproj" />
     <ProjectReference Include="..\Ed2k\Ed2k.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Semillas de Kad para el primer arranque sin aMule; luego el motor mantiene su propio nodes.dat. -->
+    <EmbeddedResource Include="Resources/nodes.dat" LogicalName="Mula.nodes.dat" />
   </ItemGroup>
 </Project>

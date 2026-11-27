@@ -4,7 +4,7 @@ using Mula;
 
 Console.OutputEncoding = new UTF8Encoding(false);
 string? profile = null, enginePath = null;
-bool autoStart = false;
+bool autoStart = false, useAmule = Environment.GetEnvironmentVariable("MULA_MOTOR") == "amule";
 var rest = new List<string>();
 for (int i = 0; i < args.Length; i++)
 {
@@ -13,20 +13,23 @@ for (int i = 0; i < args.Length; i++)
         case "--perfil" when i + 1 < args.Length: profile = args[++i]; break;
         case "--motor" when i + 1 < args.Length: enginePath = args[++i]; break;
         case "--iniciar": autoStart = true; break;
+        case "--amule": useAmule = true; break;
+        case "-c" when i + 1 < args.Length: profile = args[++i]; break;
         case "-h" or "--help" or "ayuda":
             Console.WriteLine("""
-                mula: consola para el aMule de aMule Modern (pensada para SSH).
+                mula: cliente eD2k/Kad de terminal, pensado para SSH. Lleva su propio motor (sin aMule).
 
                   mula                 abre la interfaz (ssh -t si la lanzas en una sola línea)
                   mula --iniciar       la abre y arranca el motor si está parado, sin preguntar
                   mula estado          red, velocidades y cola, en texto
                   mula add <ed2k://…>  añade uno o varios enlaces
-                  mula iniciar         arranca amuled en segundo plano (sobrevive al SSH)
-                  mula parar           cierra amuled por EC
+                  mula iniciar         arranca el motor en segundo plano (sobrevive al SSH)
+                  mula parar           para el motor (la cola queda guardada)
+                  mula servicio        el motor en primer plano (lo usa «iniciar»)
                   mula kad …           laboratorio del cliente eD2k propio (mula kad para ver la ayuda)
 
-                Opciones: --perfil <carpeta>  --motor <amuled.exe>
-                Por defecto usa %LOCALAPPDATA%\AmuleModern\.local\desktop y su motor.
+                Perfil del motor: ~/.mula/motor (mula.conf, cola, temporales, nodes.dat). Opción: --perfil <carpeta>.
+                --amule: usar el amuled de aMule Modern en vez del motor propio (con --motor <amuled.exe>).
                 """);
             return 0;
         default: rest.Add(args[i]); break;
@@ -43,7 +46,13 @@ if (rest.Count > 0 && rest[0] == "kad")
     }
 }
 
-using var engine = Engine.Locate(profile, enginePath);
+if (rest.Count > 0 && rest[0] == "servicio")
+{
+    if (useAmule) { Console.Error.WriteLine("mula servicio es el motor propio; no se combina con --amule."); return 2; }
+    return await OwnEngine.RunAsync(Path.GetFullPath(profile ?? OwnProfile.DefaultRoot));
+}
+
+using var engine = useAmule ? Engine.Locate(profile, enginePath) : Engine.LocateOwn(profile);
 try
 {
     if (rest.Count == 0)
@@ -59,9 +68,9 @@ try
     switch (rest[0])
     {
         case "iniciar":
-            if (await engine.TryConnectAsync()) { Console.WriteLine($"El motor ya está en marcha (aMule {engine.Version})."); return 0; }
+            if (await engine.TryConnectAsync()) { Console.WriteLine($"El motor ya está en marcha ({engine.DisplayName})."); return 0; }
             await engine.StartAsync();
-            Console.WriteLine($"Motor en marcha (aMule {engine.Version}, EC 127.0.0.1:{engine.Port}).");
+            Console.WriteLine($"Motor en marcha ({engine.DisplayName}, EC 127.0.0.1:{engine.Port}).");
             return 0;
         case "parar":
             if (!await engine.TryConnectAsync()) { Console.WriteLine("El motor no está en marcha."); return 0; }
@@ -69,13 +78,30 @@ try
             await engine.StopAsync();
             Console.WriteLine("Motor parado.");
             return 0;
+        case "buscar":
+        {
+            string query = string.Join(' ', rest.Skip(1));
+            if (query.Length == 0) { Console.Error.WriteLine("Uso: mula buscar <texto>"); return 2; }
+            if (!await engine.TryConnectAsync()) { Console.Error.WriteLine("Motor parado. Arráncalo con: mula iniciar"); return 1; }
+            await engine.Client!.StartSearchAsync(query, kad: true);
+            IReadOnlyList<SearchResult> found = [];
+            for (int i = 0; i < 12; i++)
+            {
+                await Task.Delay(2000);
+                found = await engine.Client.GetSearchResultsAsync();
+            }
+            foreach (var r in found.OrderByDescending(r => r.Sources).Take(30))
+                Console.WriteLine($"  {r.Sources,4} fuentes  {r.SizeText,10}  ed2k://|file|{Uri.EscapeDataString(r.Name)}|{r.Size}|{r.Hash}|/");
+            Console.WriteLine($"{found.Count} resultados.");
+            return found.Count > 0 ? 0 : 1;
+        }
         case "estado" or "status":
         {
             if (!await engine.TryConnectAsync()) { Console.WriteLine("Motor parado. Arráncalo con: mula iniciar"); return 1; }
             var client = engine.Client!;
             var stats = await client.RequestAsync(new(0x0a, EcTag.Integer(4, 0)));
             var net = NetworkState.FromTag(stats.Find(5) ?? throw new InvalidDataException("Falta el estado de red."));
-            Console.WriteLine($"aMule {engine.Version} · eD2k {net.Ed2kText}{(net.Connected && net.Server is { } s ? $" ({s.Name})" : "")} · Kad {net.KadText}");
+            Console.WriteLine(engine.IsOwn ? $"{engine.DisplayName} · Kad {net.KadText}" : $"aMule {engine.Version} · eD2k {net.Ed2kText}{(net.Connected && net.Server is { } s ? $" ({s.Name})" : "")} · Kad {net.KadText}");
             Console.WriteLine($"↓ {DownloadItem.FormatBytes(stats.Find(0x201)?.Number ?? 0)}/s  ↑ {DownloadItem.FormatBytes(stats.Find(0x200)?.Number ?? 0)}/s");
             Console.WriteLine($"Completas: {engine.IncomingPath}  ·  Temporales: {engine.TempPath}");
             foreach (var d in (await client.GetDownloadsAsync()).OrderBy(d => d.IsComplete).ThenBy(d => d.Name))

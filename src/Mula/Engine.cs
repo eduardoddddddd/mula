@@ -9,6 +9,26 @@ namespace Mula;
 // The amuled of the aMule Modern profile: attach over EC, or start/stop it headless.
 sealed class Engine(string profilePath, string enginePath) : IDisposable
 {
+    /// <summary>true: el motor propio de mula (mula servicio); false: el amuled de aMule Modern.</summary>
+    public bool IsOwn { get; private init; }
+    public string DisplayName => IsOwn ? "motor propio" : $"aMule {Version}";
+
+    /// <summary>El motor propio: el propio ejecutable de mula con «servicio», perfil en ~/.mula/motor.</summary>
+    public static Engine LocateOwn(string? profile)
+    {
+        profile ??= Environment.GetEnvironmentVariable("MULA_PROFILE") ?? OwnProfile.DefaultRoot;
+        OwnProfile.Load(profile); // crea el perfil la primera vez
+        string exe = Environment.ProcessPath ?? throw new InvalidOperationException("No sé dónde está mula.exe.");
+        return new(Path.GetFullPath(profile), exe) { IsOwn = true };
+    }
+
+    /// <summary>Carpeta del perfil de aMule Modern si existe (solo para heredar carpeta de completos y nodes.dat).</summary>
+    public static string? AmuleProfileDir()
+    {
+        string dir = Path.Combine(InstallRoot(), ".local", "desktop");
+        return Directory.Exists(dir) ? dir : null;
+    }
+
     public string ProfilePath { get; } = profilePath;
     public string EnginePath { get; } = enginePath;
     public int Port { get; private set; }
@@ -53,7 +73,7 @@ sealed class Engine(string profilePath, string enginePath) : IDisposable
         return candidates.OrderByDescending(Stamp).First();
     }
 
-    public string ConfigPath =>Path.Combine(ProfilePath, "amule.conf");
+    public string ConfigPath => Path.Combine(ProfilePath, IsOwn ? "mula.conf" : "amule.conf");
 
     private void LoadConfig()
     {
@@ -111,13 +131,15 @@ sealed class Engine(string profilePath, string enginePath) : IDisposable
         LoadConfig();
         if (Client is not null) throw new InvalidOperationException("El motor ya está en marcha.");
         if (!File.Exists(EnginePath)) throw new FileNotFoundException($"No encuentro el motor en {EnginePath}. Usa --motor.");
-        if (PortInUse()) throw new IOException($"El puerto EC {Port} ya está ocupado: hay otro amuled de este perfil arrancando o colgado.");
-        await LaunchDetachedAsync(EnginePath, $"-c \"{ProfilePath}\"", Path.GetDirectoryName(EnginePath)!, token);
+        if (PortInUse()) throw new IOException($"El puerto EC {Port} ya está ocupado: hay otro motor de este perfil arrancando o colgado.");
+        string args = IsOwn ? $"servicio -c \"{ProfilePath}\"" : $"-c \"{ProfilePath}\"";
+        await LaunchDetachedAsync(EnginePath, args, IsOwn ? ProfilePath : Path.GetDirectoryName(EnginePath)!, token);
         for (int attempt = 0; attempt < 75; attempt++)
         {
             await Task.Delay(200, token);
             if (await TryConnectAsync(token))
             {
+                if (IsOwn) return; // el motor propio recupera su cola solo
                 // Same as aMule Modern: eD2k on, autoconnect off, Kad back if it was enabled.
                 await Client!.EnableEd2kAsync(token);
                 await Client.ResumeKadAsync(token);
@@ -182,7 +204,7 @@ sealed class Engine(string profilePath, string enginePath) : IDisposable
     // Skipped while the GUI is open: it writes the same files on its own timer.
     public void RememberSnapshots(IReadOnlyList<ServerItem> servers, IReadOnlyList<DownloadItem> downloads)
     {
-        if (GuiRunning) return;
+        if (IsOwn || GuiRunning) return;
         if (servers.Count > 0) WriteSnapshot("server-snapshot.txt", ProfileSnapshot.FormatServers(servers));
         WriteSnapshot("queue-snapshot.txt", ProfileSnapshot.FormatQueue(downloads));
     }

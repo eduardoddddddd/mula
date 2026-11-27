@@ -106,15 +106,19 @@ sealed partial class App
     {
         var left = new Line().Add(" ◆ mula", Theme.AccentBold);
         if (engine.Client is null) left.Add("  motor parado", Theme.Error);
-        else left.Add($"  aMule {engine.Version}", Theme.Muted);
+        else left.Add($"  {engine.DisplayName}", Theme.Muted);
         if (guiRunning) left.Add("  · GUI abierta", Theme.Warn);
         var right = new Line();
         if (engine.Client is not null && network is { } net)
         {
-            string ed2kColor = net.Connected ? Theme.Ok : net.Connecting ? Theme.Warn : Theme.Error;
-            right.Add("eD2k ", Theme.Muted).Add("●", ed2kColor).Add(" " + net.Ed2kText.Replace("Conectado · ", ""));
-            if (net.Connected && net.Server is { } server) right.Add(" · " + TextWidth.Fit(server.Name, 22).TrimEnd(), Theme.Muted);
-            right.Add("   Kad ", Theme.Muted).Add(net.KadConnected ? "●" : "○", net.KadConnected ? Theme.Ok : net.KadRunning ? Theme.Warn : Theme.Muted);
+            if (!engine.IsOwn)
+            {
+                string ed2kColor = net.Connected ? Theme.Ok : net.Connecting ? Theme.Warn : Theme.Error;
+                right.Add("eD2k ", Theme.Muted).Add("●", ed2kColor).Add(" " + net.Ed2kText.Replace("Conectado · ", "") + "   ");
+                if (net.Connected && net.Server is { } server) right.Add(TextWidth.Fit(server.Name, 22).TrimEnd() + "   ", Theme.Muted);
+            }
+            right.Add("Kad ", Theme.Muted).Add(net.KadConnected ? "●" : "○", net.KadConnected ? Theme.Ok : net.KadRunning ? Theme.Warn : Theme.Muted);
+            if (engine.IsOwn) right.Add(" " + net.KadText);
             right.Add("   ↓ ", Theme.Info).Add(DownloadItem.FormatBytes(speedDown) + "/s");
             right.Add("  ↑ ", Theme.Accent).Add(DownloadItem.FormatBytes(speedUp) + "/s ");
         }
