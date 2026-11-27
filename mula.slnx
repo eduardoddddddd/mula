@@ -1,4 +1,6 @@
 <Solution>
   <Project Path="src/Amule/Amule.csproj" />
+  <Project Path="src/Ed2k/Ed2k.csproj" />
   <Project Path="src/Mula/Mula.csproj" />
+  <Project Path="tests/Ed2k.Tests/Ed2k.Tests.csproj" />
 </Solution>

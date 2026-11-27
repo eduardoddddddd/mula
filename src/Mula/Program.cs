@@ -23,12 +23,23 @@ for (int i = 0; i < args.Length; i++)
                   mula add <ed2k://…>  añade uno o varios enlaces
                   mula iniciar         arranca amuled en segundo plano (sobrevive al SSH)
                   mula parar           cierra amuled por EC
+                  mula kad …           laboratorio del cliente eD2k propio (mula kad para ver la ayuda)
 
                 Opciones: --perfil <carpeta>  --motor <amuled.exe>
                 Por defecto usa %LOCALAPPDATA%\AmuleModern\.local\desktop y su motor.
                 """);
             return 0;
         default: rest.Add(args[i]); break;
+    }
+}
+
+if (rest.Count > 0 && rest[0] == "kad")
+{
+    try { return await KadLab.RunAsync(rest, profile); }
+    catch (Exception ex) when (ex is IOException or InvalidDataException or FormatException or UnauthorizedAccessException or System.Net.Sockets.SocketException)
+    {
+        Console.Error.WriteLine("mula kad: " + ex.Message);
+        return 1;
     }
 }
 

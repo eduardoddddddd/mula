@@ -1,0 +1,52 @@
+# Cliente eD2k/Kad propio (sin amuled)
+
+Objetivo: que mula hable directamente con la red eD2k/Kad, sin depender del binario `amuled`. Se conserva la red y el contenido actuales y se elimina la dependencia del motor C++.
+
+Referencia: código de aMule 3.0.1 (`github.com/amule-org/amule`, etiqueta `3.0.1`, GPL-2.0-or-later, igual que mula). En rogg14 está clonado en `C:\Users\Edu\source\amule-ref`. La especificación pública está incompleta: cuando haya duda, lo que vale es lo que hace aMule.
+
+## Dónde vive
+
+- `src/Ed2k`: librería sin dependencias externas (`Mula.Ed2k`). Hash, enlaces, Kad y, más adelante, el protocolo de cliente TCP.
+- `tests/Ed2k.Tests`: pruebas como ejecutable de consola (mismo estilo que aMule Modern, sin paquetes NuGet).
+- `mula kad …`: órdenes de laboratorio para probar contra la red real mientras el motor propio madura. La interfaz sigue usando amuled hasta la fase 5.
+
+## Fases
+
+| Fase | Qué | Prueba de que funciona |
+|---|---|---|
+| 1 | MD4, hash ed2k (partes de 9 728 000 bytes), enlaces `ed2k://`, `nodes.dat`, bootstrap Kad2 por UDP sin cifrar | Vectores RFC 1320, hashes que coinciden con los de aMule y respuesta `KADEMLIA2_BOOTSTRAP_RES` de nodos reales |
+| 2 | Tabla de enrutamiento Kademlia (k-buckets), `HELLO`, `KADEMLIA2_REQ/RES` (búsqueda iterativa de nodos), `PING/PONG`, guardar `nodes.dat` | Encontrar los nodos más cercanos a un ID cualquiera |
+| 3 | Búsqueda por palabra (`SEARCH_KEY_REQ`, etiquetas de resultado) y de fuentes (`SEARCH_SOURCE_REQ`) | Misma búsqueda en mula-propio y en amuled con resultados parecidos |
+| 4 | Cliente TCP eD2k: saludo `OP_HELLO`, ofuscación RC4, petición de archivo, hashset, `REQUESTPARTS`, recepción de bloques (con zlib), verificación MD4 por parte y AICH | Descargar un archivo pequeño y que el hash ed2k coincida |
+| 5 | Gestor de descargas: varias fuentes, reanudación (`.part` y `.part.met` propios), cola, límites | Sustituir a amuled en la vista Descargas |
+| 6 | Ser buen vecino: subir, cola de subida, créditos, publicar fuentes en Kad, LowID/buddy, ofuscación Kad UDP, servidores eD2k | Ratio de subida razonable y velocidades parecidas a aMule |
+
+### Estado
+
+- **Fase 1, hecha (27-11-2026).** 39 de 40 nodos reales contestan al bootstrap en claro. El hash ed2k coincide con el de aMule en compartidos de unos 700 MB.
+- **Fase 2, hecha (27-11-2026).**
+  - Lo que incluye: `RoutingTable` (128 cubos, K = 10), `KadNode` (BOOTSTRAP, HELLO, PING/PONG, KADEMLIA2_REQ/RES, respuestas a peticiones ajenas), búsqueda iterativa con α = 3, etiquetas Kad, escritura de `nodes.dat` y **descifrado** de paquetes Kad ofuscados.
+  - Prueba en la red real (`mula kad cercanos --doble`): dos nodos con semillas distintas encuentran los mismos 10 nodos más cercanos (10/10) en ~1 s, y 6 de 6 HELLO_RES llegan descifrados.
+  - Prueba local: red simulada de 40 nodos en 127.0.0.1.
+- **Fase 3, hecha (27-11-2026).**
+  - Lo que incluye: `KadKeyword` (palabras, clave = la más larga, MD4 big-endian), SEARCH_KEY_REQ con el resto de palabras como filtro, SEARCH_SOURCE_REQ y SEARCH_RES con etiquetas, más `KadFileResult` y `KadSourceResult`.
+  - Prueba en la red real:
+    - `mula kad buscar debian iso`: 11 de 12 nodos responsables contestan y salen 421 archivos distintos en ~13 s.
+    - `mula kad fuentes <ed2k de debian-13.7.0-amd64-netinst.iso>`: 3 fuentes directas con IP:puerto, cuyas opciones de cifrado son 0x02, 0x03 y 0x07. La de 0x07 exige ofuscación, así que la fase 4 necesita el cifrado TCP.
+  - Prueba local: búsqueda por palabra y de fuentes en la red simulada.
+
+Estimación (sesiones largas de agente): fases 1-3, 3-4; fase 4, 2-3; fases 5-6, 6-8 más pruebas en la red real.
+
+## Decisiones
+
+- Los nodos Kad v6 o superiores contestan al HELLO **cifrado con nuestro ID Kad**, aunque se lo pidamos en claro (`SendMyDetails` con `cryptTargetID`). Por eso el descifrado (`KadCrypt`) se adelantó a la fase 2:
+  - Clave = MD5(ID Kad, 16 bytes, mismo orden que `WriteUInt128`, + 2 bytes aleatorios).
+  - RC4 sin descartar los primeros bytes.
+  - Magia `0x395F2EC1`, relleno y dos claves de verificación de 4 bytes (el comentario de aMule dice 2, pero el código lee 4).
+- Mientras no exista la prueba de cortafuegos, nuestro HELLO lleva `KADMISCOPTIONS` = UDP y TCP con cortafuegos. Así los demás no nos meten en sus tablas, igual que hace aMule cuando no es accesible.
+- Paquetes Kad enviados sin cifrar en las fases 1-3.
+- Búsqueda: se pregunta a los nodos encontrados por la búsqueda iterativa que comparten 8 bits o más con el objetivo (`SEARCHTOLERANCE` = 2^24 sobre la palabra alta). Se recogen respuestas durante una ventana fija, 8 s por defecto. El filtro por las demás palabras se aplica también en local, como subcadena, igual que el nodo remoto.
+- Los ID que salen de un hash MD4 (palabras, archivos, usuarios) se leen como big-endian (`SetValueBE`). En el cable van como cuatro `uint32` little-endian, así que cada grupo de 4 bytes del hash aparece invertido. aMule acepta paquetes en claro (`EncryptedDatagramSocket::DecryptReceivedClient` los deja pasar si empiezan por `0xE4`/`0xE5`). La ofuscación llega en la fase 6.
+- Cada ID Kad (128 bits) se serializa como cuatro `uint32` little-endian, de la palabra más significativa a la menos (`CFileDataIO::WriteUInt128`).
+- Las IP en Kad son `uint32` en orden de host: `a.b.c.d` = `a<<24 | b<<16 | c<<8 | d`, escrito little-endian (`KadIPToString`).
+- Hash ed2k: número de partes = `tamaño / PARTSIZE + 1`. La última puede quedar vacía (MD4 de nada) cuando el tamaño es múltiplo exacto. Con una sola parte, el hash del archivo es el de esa parte; si hay más, es el MD4 de los hashes concatenados (`ThreadTasks.cpp`, `KnownFile.cpp`).

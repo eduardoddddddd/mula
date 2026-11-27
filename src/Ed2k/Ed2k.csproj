@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Mula.Ed2k</RootNamespace>
+  </PropertyGroup>
+</Project>

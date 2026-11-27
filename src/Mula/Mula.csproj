@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Amule\Amule.csproj" />
+    <ProjectReference Include="..\Ed2k\Ed2k.csproj" />
   </ItemGroup>
 </Project>

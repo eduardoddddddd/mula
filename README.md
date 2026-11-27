@@ -64,6 +64,7 @@ Opciones: `--perfil <carpeta>`, `--motor <amuled.exe>`, o las variables `MULA_PR
 
 - `src/Amule`: cliente EC copiado de aMule Modern (sin cambios salvo `EcClientState.cs`).
 - `src/Mula`: terminal ANSI propia (sin dependencias), motor, vistas y órdenes.
+- `src/Ed2k`: cliente eD2k/Kad propio, en desarrollo, para dejar de depender de `amuled`. Hoja de ruta en [docs/cliente-ed2k.md](docs/cliente-ed2k.md). Se prueba con `mula kad …` y `dotnet run --project tests/Ed2k.Tests`.
 - Compilación Debug: `MULA_KEYS="/global dune{enter}{wait5}{c-left}"` reproduce teclas para probar la interfaz.
 
 Licencia GPL-2.0-or-later, como aMule Modern.
