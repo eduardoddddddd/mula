@@ -4,7 +4,7 @@ using Mula;
 
 Console.OutputEncoding = new UTF8Encoding(false);
 string? profile = null, enginePath = null;
-bool autoStart = false, useAmule = Environment.GetEnvironmentVariable("MULA_MOTOR") == "amule";
+bool autoStart = false, json = false, useAmule = Environment.GetEnvironmentVariable("MULA_MOTOR") == "amule";
 var rest = new List<string>();
 for (int i = 0; i < args.Length; i++)
 {
@@ -14,6 +14,7 @@ for (int i = 0; i < args.Length; i++)
         case "--motor" when i + 1 < args.Length: enginePath = args[++i]; break;
         case "--iniciar": autoStart = true; break;
         case "--amule": useAmule = true; break;
+        case "--json": json = true; break;
         case "-c" when i + 1 < args.Length: profile = args[++i]; break;
         case "-h" or "--help" or "ayuda":
             Console.WriteLine("""
@@ -21,8 +22,13 @@ for (int i = 0; i < args.Length; i++)
 
                   mula                 abre la interfaz (ssh -t si la lanzas en una sola línea)
                   mula --iniciar       la abre y arranca el motor si está parado, sin preguntar
-                  mula estado          red, velocidades y cola, en texto
+                  mula estado          red, velocidades y cola numerada (--json para scripts)
+                  mula buscar <texto>  busca en Kad, numera los resultados (--json) y los guarda para «bajar»
+                  mula bajar <n…>      descarga por número de la última búsqueda
                   mula add <ed2k://…>  añade uno o varios enlaces
+                  mula pausa|reanudar|cancelar <n… | hash | todas>   números de mula estado
+                  mula limpiar         quita de la lista las completadas (los archivos se quedan)
+                  mula compartidos     lo que compartes (--json)
                   mula iniciar         arranca el motor en segundo plano (sobrevive al SSH)
                   mula parar           para el motor (la cola queda guardada)
                   mula servicio        el motor en primer plano (lo usa «iniciar»)
@@ -78,37 +84,6 @@ try
             await engine.StopAsync();
             Console.WriteLine("Motor parado.");
             return 0;
-        case "buscar":
-        {
-            string query = string.Join(' ', rest.Skip(1));
-            if (query.Length == 0) { Console.Error.WriteLine("Uso: mula buscar <texto>"); return 2; }
-            if (!await engine.TryConnectAsync()) { Console.Error.WriteLine("Motor parado. Arráncalo con: mula iniciar"); return 1; }
-            await engine.Client!.StartSearchAsync(query, kad: true);
-            IReadOnlyList<SearchResult> found = [];
-            for (int i = 0; i < 12; i++)
-            {
-                await Task.Delay(2000);
-                found = await engine.Client.GetSearchResultsAsync();
-            }
-            foreach (var r in found.OrderByDescending(r => r.Sources).Take(30))
-                Console.WriteLine($"  {r.Sources,4} fuentes  {r.SizeText,10}  ed2k://|file|{Uri.EscapeDataString(r.Name)}|{r.Size}|{r.Hash}|/");
-            Console.WriteLine($"{found.Count} resultados.");
-            return found.Count > 0 ? 0 : 1;
-        }
-        case "estado" or "status":
-        {
-            if (!await engine.TryConnectAsync()) { Console.WriteLine("Motor parado. Arráncalo con: mula iniciar"); return 1; }
-            var client = engine.Client!;
-            var stats = await client.RequestAsync(new(0x0a, EcTag.Integer(4, 0)));
-            var net = NetworkState.FromTag(stats.Find(5) ?? throw new InvalidDataException("Falta el estado de red."));
-            Console.WriteLine(engine.IsOwn ? $"{engine.DisplayName} · Kad {net.KadIdText}" : $"aMule {engine.Version} · eD2k {net.Ed2kText}{(net.Connected && net.Server is { } s ? $" ({s.Name})" : "")} · Kad {net.KadText}");
-            Console.WriteLine($"↓ {DownloadItem.FormatBytes(stats.Find(0x201)?.Number ?? 0)}/s  ↑ {DownloadItem.FormatBytes(stats.Find(0x200)?.Number ?? 0)}/s");
-            if (stats.Find(0x2F0)?.String is { } summary) Console.WriteLine(summary);
-            Console.WriteLine($"Completas: {engine.IncomingPath}  ·  Temporales: {engine.TempPath}");
-            foreach (var d in (await client.GetDownloadsAsync()).OrderBy(d => d.IsComplete).ThenBy(d => d.Name))
-                Console.WriteLine($"  {d.ProgressText,8}  {d.SpeedText,11}  {d.StateText,-12} {TextWidth.Clean(d.Name)}");
-            return 0;
-        }
         case "add" or "añadir":
         {
             var links = rest.Skip(1).Where(l => l.StartsWith("ed2k://", StringComparison.OrdinalIgnoreCase)).ToArray();
@@ -125,6 +100,7 @@ try
             return added == links.Length ? 0 : 3;
         }
         default:
+            if (await Cli.RunAsync(engine, rest, json) is int code) return code;
             Console.Error.WriteLine($"Orden desconocida: {rest[0]}. Prueba mula --help");
             return 2;
     }

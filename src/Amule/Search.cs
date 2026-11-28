@@ -45,10 +45,14 @@ public sealed partial class EcClient
         var type = EcTag.Integer(0x701, kad ? 2ul : global ? 1ul : 0ul, 4);
         await RequestAsync(new(0x26, type with { Children = [EcTag.Text(0x702, query), EcTag.Text(0x705, "")] }), token);
     }
+    /// <summary>El motor propio avisa (0x2FF) cuando la búsqueda en curso ya terminó; amuled no, y se queda en null.</summary>
+    public bool? LastSearchFinished { get; private set; }
+
     public async Task<IReadOnlyList<SearchResult>> GetSearchResultsAsync(CancellationToken token = default)
     {
         var reply = await RequestAsync(new(0x28, EcTag.Integer(4, 2)), token);
         if (reply.Operation != 0x28) throw new InvalidDataException("Respuesta de búsqueda inesperada.");
+        LastSearchFinished = reply.Find(0x2FF) is { } done ? done.Number == 1 : null;
         return reply.Tags.Where(t => t.Name == 0x700).Select(SearchResult.FromTag).ToArray();
     }
     public Task<EcPacket> StopSearchAsync(CancellationToken token = default) => RequestAsync(new(0x27), token);

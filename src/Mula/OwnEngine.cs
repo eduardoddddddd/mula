@@ -62,6 +62,11 @@ sealed class OwnEngine : IAsyncDisposable
     private readonly ConcurrentDictionary<string, DateTime> publishedSources = new();
     private readonly ConcurrentDictionary<string, DateTime> publishedKeywords = new();
 
+    // Búsquedas vigiladas (vigiladas.json)
+    private readonly List<Watch> watches = [];
+    private readonly SemaphoreSlim watchGate = new(1, 1);
+    private string WatchPath => Path.Combine(profile.Root, "vigiladas.json");
+
     // Búsqueda en curso
     private readonly ConcurrentDictionary<string, KadFileResult> results = new();
     private CancellationTokenSource? searchCts;
@@ -93,6 +98,7 @@ sealed class OwnEngine : IAsyncDisposable
         engine.StartUploads();
         engine.StartPreview();
         await engine.LoadListAsync();
+        engine.LoadWatches();
         _ = Task.Run(engine.KadLoopAsync);
         _ = Task.Run(engine.ShareLoopAsync);
         try
@@ -145,6 +151,123 @@ sealed class OwnEngine : IAsyncDisposable
         catch (SocketException e) { Log($"Subida: no puedo escuchar en TCP {profile.TcpPort} ({e.Message}); solo se descargará."); }
     }
 
+    // ---------------- Búsquedas vigiladas ----------------
+
+    private void LoadWatches()
+    {
+        try
+        {
+            if (File.Exists(WatchPath) && JsonSerializer.Deserialize<List<Watch>>(File.ReadAllText(WatchPath)) is { } saved) watches.AddRange(saved);
+        }
+        catch (Exception e) when (e is JsonException or IOException) { Log("vigiladas.json: " + e.Message); }
+    }
+
+    private void SaveWatches()
+    {
+        try
+        {
+            File.WriteAllText(WatchPath + ".tmp", JsonSerializer.Serialize(watches, new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(WatchPath + ".tmp", WatchPath, overwrite: true);
+        }
+        catch (IOException e) { Log("vigiladas.json: " + e.Message); }
+    }
+
+    /// <summary>
+    /// Cada vigilada se repite cada WatchHours horas. Se añaden como mucho 3 coincidencias por vuelta: que cumplan sus filtros,
+    /// que no estén ya en Compartidos ni en la cola, que no se añadieran antes y que el escudo anti-fakes no las marque.
+    /// </summary>
+    private async Task WatchLoopAsync()
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromMinutes(2), life.Token);
+            while (!life.IsCancellationRequested)
+            {
+                List<Watch> due;
+                await watchGate.WaitAsync(life.Token);
+                try { due = watches.Where(w => DateTime.UtcNow - w.LastRun >= TimeSpan.FromHours(profile.WatchHours)).ToList(); }
+                finally { watchGate.Release(); }
+                foreach (var w in due)
+                {
+                    if (kad is not { } node) break;
+                    try
+                    {
+                        var (files, _) = await node.SearchKeywordAsync(w.Query, TimeSpan.FromSeconds(20), token: life.Token);
+                        var hits = files.Where(f => w.Matches(f.Name, (long)f.Size)).ToList();
+                        var fresh = hits.Where(f => library.Get(f.Hash) is null && !items.ContainsKey(f.HashHex) && !w.Added.Contains(f.HashHex)
+                                                    && FakeCheck.SuspiciousResult(f.Name, f.Size, f.Tags, f.Sources, f.Nodes, f.PublishInfo) is null)
+                            .OrderByDescending(f => f.Sources).Take(3).ToList();
+                        foreach (var f in fresh)
+                        {
+                            await AddAsync(f.Link.ToString());
+                            w.Added.Add(f.HashHex);
+                            Log($"Vigilada {w.Describe()}: añadido {f.Name}");
+                        }
+                        w.LastRun = DateTime.UtcNow;
+                        w.LastFound = hits.Count;
+                    }
+                    catch (InvalidOperationException) { } // la misma palabra se está buscando a mano: a la próxima
+                    catch (Exception e) when (e is IOException or FormatException) { Log($"Vigilada {w.Describe()}: {e.Message}"); w.LastRun = DateTime.UtcNow; }
+                    await watchGate.WaitAsync(life.Token);
+                    try { SaveWatches(); } finally { watchGate.Release(); }
+                }
+                await Task.Delay(TimeSpan.FromMinutes(10), life.Token);
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    // ---------------- Post-procesado ----------------
+
+    /// <summary>VideoDir, AudioDir, BookDir o RomDir según la extensión; si no hay, la carpeta de completos.</summary>
+    private string DestinationFor(string name) =>
+        profile.KindDirs.TryGetValue(PostProcess.KindOf(name), out var dir) && dir.Length > 0 ? dir : profile.IncomingDir;
+
+    /// <summary>
+    /// Tras completar: un .zip de solo audio se extrae en AudioDir (el .zip se queda y se sigue compartiendo); luego
+    /// OnCompleteUrl (POST JSON) y OnCompleteCmd (con los datos en variables de entorno MULA_*, nunca dentro de la orden).
+    /// </summary>
+    private async Task AfterCompleteAsync(Ed2kFileLink link, string path)
+    {
+        IReadOnlyList<string>? extracted = null;
+        if (path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) && profile.KindDirs.TryGetValue(MediaKind.Audio, out var audio) && audio.Length > 0)
+        {
+            try
+            {
+                extracted = PostProcess.ExtractAudioZip(path, audio);
+                if (extracted is not null) Log($"Extraído {link.Name}: {extracted.Count} archivos en {audio}");
+            }
+            catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException) { Log($"No pude extraer {link.Name}: {e.Message}"); }
+        }
+        string kind = PostProcess.KindOf(link.Name).ToString().ToLowerInvariant();
+        if (profile.OnCompleteUrl is { Length: > 0 } url)
+        {
+            try
+            {
+                using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+                var body = JsonSerializer.Serialize(new { name = link.Name, path, size = link.Size, hash = link.HashHex, kind, link = link.ToString(), extracted });
+                using var response = await http.PostAsync(url, new System.Net.Http.StringContent(body, Encoding.UTF8, "application/json"), life.Token);
+                Log($"OnCompleteUrl {url}: {(int)response.StatusCode}");
+            }
+            catch (Exception e) when (e is System.Net.Http.HttpRequestException or TaskCanceledException or UriFormatException or InvalidOperationException) { Log($"OnCompleteUrl {url}: {e.Message}"); }
+        }
+        if (profile.OnCompleteCmd is { Length: > 0 } cmd)
+        {
+            try
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo(cmd, profile.OnCompleteArgs) { UseShellExecute = false, CreateNoWindow = true };
+                psi.Environment["MULA_FILE"] = path;
+                psi.Environment["MULA_NAME"] = link.Name;
+                psi.Environment["MULA_HASH"] = link.HashHex;
+                psi.Environment["MULA_SIZE"] = link.Size.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                psi.Environment["MULA_KIND"] = kind;
+                using var process = System.Diagnostics.Process.Start(psi);
+                Log($"OnCompleteCmd lanzado para {link.Name}");
+            }
+            catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException) { Log($"OnCompleteCmd: {e.Message}"); }
+        }
+    }
+
     /// <summary>Vista previa por HTTP (PreviewBind:PreviewPort de mula.conf; 0 la desactiva).</summary>
     private void StartPreview()
     {
@@ -187,7 +310,8 @@ sealed class OwnEngine : IAsyncDisposable
     {
         try
         {
-            var folders = new[] { profile.IncomingDir }.Concat(profile.SharedDirs).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var folders = new[] { profile.IncomingDir }.Concat(profile.SharedDirs).Concat(profile.KindDirs.Values)
+                .Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             await library.ScanAsync(folders, Path.Combine(profile.Root, "compartidos.json"), profile.AmuleKnownMet, life.Token);
         }
         catch (OperationCanceledException) { throw; }
@@ -222,6 +346,7 @@ sealed class OwnEngine : IAsyncDisposable
                 {
                     kad = node; // visible para búsquedas y descargas tras el primer arranque
                     _ = Task.Run(PublishLoopAsync);
+                    _ = Task.Run(WatchLoopAsync);
                     if (uploads is not null) _ = Task.Run(() => FirewallLoopAsync(node));
                 }
                 if (node.Table.Count > 0) NodesDat.Write(NodesPath, node.Table.All());
@@ -447,13 +572,14 @@ sealed class OwnEngine : IAsyncDisposable
                 if (!await manager.RunAsync(cts.Token)) return;
                 var hashes = file.PartHashes;
                 finishing = true;
-                item.FinalPath = await file.FinishAsync(profile.IncomingDir, cts.Token);
+                item.FinalPath = await file.FinishAsync(DestinationFor(item.Link.Name), cts.Token);
                 library.Remove(file);
                 await file.DisposeAsync();
                 item.File = null;
                 if (hashes is not null) library.Add(new CompleteFile(item.FinalPath, new Ed2kHashSet(item.Link.Size, item.Link.Hash, hashes)));
                 Log($"Completado: {item.Link.Name} → {item.FinalPath}");
                 await SaveListAsync();
+                await AfterCompleteAsync(item.Link, item.FinalPath);
             }
             catch (OperationCanceledException) { }
             catch (Exception e)
@@ -604,7 +730,8 @@ sealed class OwnEngine : IAsyncDisposable
             }
             case 0x27: searchCts?.Cancel(); return Ok();
             case 0x28:
-                return new(0x28, results.Values.Select(ResultTag).ToArray());
+                // 0x2FF (propia): la búsqueda ya terminó (Kad la corta en cuanto contestan los nodos).
+                return new(0x28, [.. results.Values.Select(ResultTag), EcTag.Integer(0x2FF, searchTask is null or { IsCompleted: true } ? 1ul : 0)]);
             case 0x2a:
             {
                 string hash = Convert.ToHexString(request.Tags.FirstOrDefault()?.Data ?? []);
@@ -633,6 +760,38 @@ sealed class OwnEngine : IAsyncDisposable
                 return Ok();
             }
             case 0x08: return Ok();
+            case 0xF1: // propia: vigilar una búsqueda
+            {
+                string query = request.Find(0)?.String?.Trim() ?? "";
+                if (KadKeyword.Words(query).Count == 0) return Fail("La búsqueda vigilada necesita al menos una palabra de 3 letras o más.");
+                long? min = request.Find(0x2E0)?.Number is { } a ? (long)a : null, max = request.Find(0x2E1)?.Number is { } b ? (long)b : null;
+                var exts = request.Find(0x2E2)?.String?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(e => e.TrimStart('.').ToLowerInvariant()).ToArray();
+                Watch w;
+                await watchGate.WaitAsync(life.Token);
+                try
+                {
+                    w = new Watch(watches.Count == 0 ? 1 : watches.Max(x => x.Id) + 1, query, min, max, exts is { Length: > 0 } ? exts : null);
+                    watches.Add(w);
+                    SaveWatches();
+                }
+                finally { watchGate.Release(); }
+                return new(1, EcTag.Text(0, $"Vigilando {w.Describe()} (n.º {w.Id}): se busca cada {profile.WatchHours} h y se añade solo lo que encaje y no parezca falso."));
+            }
+            case 0xF2: // propia: listar vigiladas
+                return new(0xF2, [.. watches.Select(w => EcTag.Text(0x2E5,
+                    $"{w.Id}. {w.Describe()} · {(w.LastRun == default ? "aún sin buscar" : $"última {w.LastRun.ToLocalTime():dd/MM HH:mm}, {w.LastFound} coinciden")} · {w.Added.Count} añadidas"))]);
+            case 0xF3: // propia: dejar de vigilar
+            {
+                int id = (int)(request.Find(0x2E6)?.Number ?? 0);
+                await watchGate.WaitAsync(life.Token);
+                try
+                {
+                    if (watches.RemoveAll(w => w.Id == id) == 0) return Fail($"No hay ninguna búsqueda vigilada con el número {id}.");
+                    SaveWatches();
+                }
+                finally { watchGate.Release(); }
+                return new(1, EcTag.Text(0, $"Búsqueda vigilada {id} borrada."));
+            }
             case 0xF0: // propia: modo secuencial / vista previa de la selección (0x2FE = 1 activa, 0 desactiva; sin ella, alterna)
             {
                 var chosen = Selected(request).Where(i => !i.Complete).ToList();
@@ -799,7 +958,8 @@ sealed class OwnEngine : IAsyncDisposable
 /// <summary>Perfil del motor propio: <c>~/.mula/motor/mula.conf</c> con el mismo formato clave=valor que amule.conf.</summary>
 sealed record OwnProfile(string Root, int EcPort, string EcPasswordHash, string IncomingDir, string TempDir, int KadPort, string? AmuleNodesDat,
     int TcpPort, uint MaxDownload, uint MaxUpload, int UploadSlots, IReadOnlyList<string> SharedDirs, string? AmuleKnownMet,
-    IPAddress PreviewBind, int PreviewPort)
+    IPAddress PreviewBind, int PreviewPort,
+    IReadOnlyDictionary<MediaKind, string> KindDirs, string? OnCompleteUrl, string? OnCompleteCmd, string OnCompleteArgs, int WatchHours)
 {
     public const int DefaultEcPort = 60780;
     public static string DefaultRoot => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".mula", "motor");
@@ -842,6 +1002,9 @@ sealed record OwnProfile(string Root, int EcPort, string EcPasswordHash, string 
         if (Value("MaxUpload") == "") missing.Add("MaxUpload=0");
         if (Value("UploadSlots") == "") missing.Add("UploadSlots=6");
         if (Value("SharedDirs") == "") missing.Add("SharedDirs=");
+        if (!lines.Any(l => l.StartsWith("VideoDir=", StringComparison.Ordinal)))
+            missing.AddRange(["# Post-procesado: carpeta por tipo (vacía = IncomingDir); OnCompleteUrl recibe un POST JSON y OnCompleteCmd se lanza con MULA_FILE, MULA_NAME, MULA_HASH, MULA_SIZE y MULA_KIND",
+                "VideoDir=", "AudioDir=", "BookDir=", "RomDir=", "OnCompleteUrl=", "OnCompleteCmd=", "OnCompleteArgs=", "# Búsquedas vigiladas: cada cuántas horas", "WatchHours=4"]);
         if (Value("PreviewPort") == "") missing.AddRange(["# Vista previa por HTTP del modo secuencial (/vista); PreviewPort=0 la desactiva", "PreviewBind=127.0.0.1", "PreviewPort=60790"]);
         if (missing.Count > 0)
         {
@@ -859,7 +1022,12 @@ sealed record OwnProfile(string Root, int EcPort, string EcPasswordHash, string 
             int.TryParse(Value("UploadSlots"), out int us) && us > 0 ? us : 6,
             shared, knownMet is not null && File.Exists(knownMet) ? knownMet : null,
             IPAddress.TryParse(Value("PreviewBind"), out var bind) ? bind : IPAddress.Loopback,
-            int.TryParse(Value("PreviewPort"), out int pp) ? pp : 0);
+            int.TryParse(Value("PreviewPort"), out int pp) ? pp : 0,
+            new Dictionary<MediaKind, string> { [MediaKind.Video] = Value("VideoDir"), [MediaKind.Audio] = Value("AudioDir"), [MediaKind.Book] = Value("BookDir"), [MediaKind.Rom] = Value("RomDir") }
+                .Where(kv => kv.Value.Length > 0).ToDictionary(),
+            Value("OnCompleteUrl") is { Length: > 0 } ocu ? ocu : null, Value("OnCompleteCmd") is { Length: > 0 } occ ? occ : null, Value("OnCompleteArgs"),
+            int.TryParse(Value("WatchHours"), out int wh) && wh > 0 ? wh : 4);
+        foreach (var dir in profile.KindDirs.Values) Directory.CreateDirectory(dir);
         Directory.CreateDirectory(profile.IncomingDir);
         Directory.CreateDirectory(profile.TempDir);
         return profile;

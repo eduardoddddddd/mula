@@ -209,8 +209,9 @@ sealed partial class App
     {
         string hints = view switch
         {
-            View.Descargas => "Tab vista · ↑↓ mover · Espacio marca · Enter pausa/reanuda · Supr cancela · /limpiar",
-            View.Buscar => "Tab vista · ↑↓ mover · Espacio marca · Enter descarga · Ctrl+←→ pestañas · Ctrl+W cierra",
+            View.Descargas => "Tab vista · ↑↓ mover · Espacio marca · Enter pausa/reanuda · Supr cancela · Alt+V vista previa · Alt+Y copia",
+            View.Buscar => "Tab vista · ↑↓ · Enter descarga · Ctrl+←→ pestañas · /filtrar · Alt+S ordena · Alt+Y copia",
+            View.Compartidos => "Tab vista · ↑↓ mover · /filtrar · Alt+S ordena · Alt+Y copia el enlace",
             View.Servidores => "Tab vista · ↑↓ mover · Enter conecta · Supr quita",
             _ => "Tab vista · ↑↓ mover · / comandos"
         };
@@ -346,6 +347,8 @@ sealed partial class App
         if (searches.Current is { } current)
         {
             status.Add("«" + current.Query + "»", Theme.Strong).Add($"  {current.Kind} · {current.Results.Count} resultados", Theme.Muted);
+            if (filters.GetValueOrDefault(View.Buscar).Text is { } ft) status.Add($" · filtro «{ft}»: {results.Count}", Theme.Accent);
+            if (sortBy.GetValueOrDefault(View.Buscar) is { Length: > 0 } so) status.Add($" · por {so}", Theme.Muted);
             if (current.Live && SearchActive) status.Add($"  {Spinner[ticks % Spinner.Length]} buscando…", Theme.Accent);
             else if (current.Live) status.Add("  · en vivo", Theme.Ok);
             else status.Add($"  · congelada {Ago(current.Started)} · /rebuscar la relanza", Theme.Muted);
@@ -396,6 +399,12 @@ sealed partial class App
         if (engine.IsOwn && ownSummary is { } summary)
         {
             output.Add(new Line().Add(" " + TextWidth.Fit(summary, Math.Max(10, w - 2)).TrimEnd(), summary.Contains("LowID") ? Theme.Warn : Theme.Muted));
+            height--;
+        }
+        string? ft = filters.GetValueOrDefault(View.Compartidos).Text;
+        if (ft is not null || sortBy.GetValueOrDefault(View.Compartidos) is { Length: > 0 })
+        {
+            output.Add(new Line().Add($" {(ft is null ? "" : $"filtro «{ft}»: {shared.Count} de {sharedAll.Count}")}{(sortBy.GetValueOrDefault(View.Compartidos) is { Length: > 0 } so ? $" · por {so}" : "")}", Theme.Accent));
             height--;
         }
         SharedRows(output, w, height);

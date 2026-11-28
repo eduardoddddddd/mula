@@ -183,6 +183,12 @@ sealed class Terminal : IDisposable
         Write(sb.ToString());
     }
 
+    /// <summary>
+    /// Copia al portapapeles del equipo desde el que se conecta por SSH (OSC 52). Lo entienden Windows Terminal, iTerm2,
+    /// kitty, WezTerm y xterm con allowWindowOps; dentro de tmux hace falta «set -g set-clipboard on».
+    /// </summary>
+    public void CopyToClipboard(string text) => Write("\x1b]52;c;" + Convert.ToBase64String(Encoding.UTF8.GetBytes(text)) + "\x07");
+
     private void Write(string text)
     {
         output.Write(Encoding.UTF8.GetBytes(text));

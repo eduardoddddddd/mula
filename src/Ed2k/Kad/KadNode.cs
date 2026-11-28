@@ -163,6 +163,8 @@ public sealed class KadNode : IDisposable
 
     /// <summary>Nodos que pueden guardar un objetivo: los que comparten al menos 8 bits con él (SEARCHTOLERANCE = 2^24).</summary>
     public const int ToleranceBits = 8;
+    /// <summary>Silencio tras la respuesta de todos los nodos consultados con el que una búsqueda termina antes de su ventana.</summary>
+    public TimeSpan QuietAfterAll { get; set; } = TimeSpan.FromSeconds(2);
 
     private readonly ConcurrentDictionary<UInt128, System.Threading.Channels.Channel<(IPEndPoint From, KadSearchResponse Response)>> searches = new();
 
@@ -221,15 +223,28 @@ public sealed class KadNode : IDisposable
             int packets = 0;
             using var window = CancellationTokenSource.CreateLinkedTokenSource(token, life.Token);
             window.CancelAfter(collect);
+            var lastPacket = Stopwatch.StartNew();
             try
             {
-                while (await inbox.Reader.WaitToReadAsync(window.Token))
+                while (true)
+                {
+                    // Se corta antes si ya contestaron todos los nodos consultados y llevan QuietAfterAll sin mandar nada
+                    // (un nodo puede mandar sus resultados en varios paquetes).
+                    // En la red real casi siempre falla alguno: con 5 de cada 6 basta el doble de silencio.
+                    if (holders.Count > 0 && (answered.Count >= holders.Count && lastPacket.Elapsed >= QuietAfterAll
+                                              || answered.Count * 6 >= holders.Count * 5 && lastPacket.Elapsed >= 2 * QuietAfterAll)) break;
+                    using var tick = CancellationTokenSource.CreateLinkedTokenSource(window.Token);
+                    tick.CancelAfter(TimeSpan.FromMilliseconds(250));
+                    try { if (!await inbox.Reader.WaitToReadAsync(tick.Token)) break; }
+                    catch (OperationCanceledException) when (!window.IsCancellationRequested) { continue; }
                     while (inbox.Reader.TryRead(out var item))
                     {
                         packets++;
                         answered.Add(item.Item1);
+                        lastPacket.Restart();
                         foreach (var (answer, tags) in item.Item2.Entries) onEntry(answer, tags);
                     }
+                }
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
             return new KadSearchReport(label, target, holders.Count, answered.Count, packets, watch.Elapsed);

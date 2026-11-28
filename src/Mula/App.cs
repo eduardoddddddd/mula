@@ -23,10 +23,36 @@ sealed partial class App(Engine engine, bool autoStart)
     private IReadOnlyList<DownloadItem> downloads = [];
     private readonly Dictionary<string, double> averages = [];
     private readonly SearchStore searches = new(SearchStore.DefaultPath());
-    private IReadOnlyList<SearchResult> results => searches.Current?.Results ?? [];
+    // Filtro (/filtrar) y orden (Alt+S, /ordenar) por vista; las listas visibles se recalculan solo si cambia algo.
+    private readonly Dictionary<View, (string Text, Mula.Ed2k.Share.TextFilter? Filter)> filters = [];
+    private readonly Dictionary<View, string> sortBy = [];
+    private (object? Source, int Count, string Filter, string Sort, IReadOnlyList<SearchResult> List) resultCache;
+    private (object? Source, int Count, string Filter, string Sort, IReadOnlyList<SharedFile> List) sharedCache;
+    private IReadOnlyList<SearchResult> results => Visible(View.Buscar, searches.Current?.Results ?? [], ref resultCache, r => r.Name, r => (long)r.Size, r => (long)r.Sources);
+    private IReadOnlyList<SharedFile> shared => Visible(View.Compartidos, sharedAll, ref sharedCache, s => s.Name, s => (long)s.Size, s => (long)s.Uploaded);
+    private bool searchFinished;
+
+    private IReadOnlyList<T> Visible<T>(View v, IReadOnlyList<T> source, ref (object? Source, int Count, string Filter, string Sort, IReadOnlyList<T> List) cache,
+        Func<T, string> name, Func<T, long> size, Func<T, long> sources)
+    {
+        string text = filters.GetValueOrDefault(v).Text ?? "", sort = sortBy.GetValueOrDefault(v, "");
+        if (ReferenceEquals(cache.Source, source) && cache.Count == source.Count && cache.Filter == text && cache.Sort == sort) return cache.List;
+        IEnumerable<T> rows = source;
+        if (filters.GetValueOrDefault(v).Filter is { } f) rows = rows.Where(r => f.Matches(name(r), size(r)));
+        rows = sort switch
+        {
+            "tamaño" => rows.OrderByDescending(size),
+            "nombre" => rows.OrderBy(name, StringComparer.CurrentCultureIgnoreCase),
+            "fuentes" => rows.OrderByDescending(sources),
+            _ => rows,
+        };
+        var list = rows.ToList();
+        cache = (source, source.Count, text, sort, list);
+        return list;
+    }
     private string lastKind = engine.IsOwn ? "kad" : "servidor";
     private IReadOnlyList<ServerItem> servers = [];
-    private IReadOnlyList<SharedFile> shared = [];
+    private IReadOnlyList<SharedFile> sharedAll = [];
     /// <summary>Resumen de subida del motor propio (etiqueta 0x2F0): compartidos, subidas, cola, hashes y puerto TCP.</summary>
     private string? ownSummary;
     private string[] log = [];
@@ -197,11 +223,13 @@ sealed partial class App(Engine engine, bool autoStart)
                 servers = Sort(await client.GetServersAsync(life.Token));
                 lastServers = DateTime.UtcNow;
             }
-            if (view == View.Compartidos) shared = [.. (await client.GetSharedFilesAsync(life.Token)).OrderBy(s => s.Name, StringComparer.CurrentCultureIgnoreCase)];
+            if (view == View.Compartidos) sharedAll = [.. (await client.GetSharedFilesAsync(life.Token)).OrderBy(s => s.Name, StringComparer.CurrentCultureIgnoreCase)];
             if (view == View.Registro) log = (await client.GetActivityLogAsync(life.Token)).Replace("\r", "").Split('\n', StringSplitOptions.RemoveEmptyEntries);
             if (SearchActive && searches.LiveTab is { } live)
             {
                 var fresh = (await client.GetSearchResultsAsync(life.Token)).OrderByDescending(r => r.Sources).ThenBy(r => r.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
+                // El motor propio dice cuándo ha terminado: así el indicador no gira 90 s sin motivo.
+                searchFinished = client.LastSearchFinished == true;
                 // Never let an empty engine list (restart, another client's search) wipe a tab.
                 if (fresh.Count > 0 && (fresh.Count != live.Results.Count || fresh.Sum(r => (long)r.Sources) != live.Results.Sum(r => (long)r.Sources)))
                 {
@@ -227,7 +255,8 @@ sealed partial class App(Engine engine, bool autoStart)
         }
     }
 
-    private bool SearchActive => searches.LiveTab is { } live && DateTime.UtcNow - live.Started < TimeSpan.FromSeconds(90);
+    private bool SearchActive => searches.LiveTab is { } live && DateTime.UtcNow - live.Started < TimeSpan.FromSeconds(90)
+                                 && !(searchFinished && DateTime.UtcNow - live.Started > TimeSpan.FromSeconds(3));
 
     private IReadOnlyList<DownloadItem> Smooth(IReadOnlyList<DownloadItem> items)
     {
@@ -283,6 +312,8 @@ sealed partial class App(Engine engine, bool autoStart)
         if (ctrl && key.Key == ConsoleKey.P || key.KeyChar == '\x10') { await TogglePauseAsync(); return; }
         // Alt+letra para no robarle letras a la caja de entrada (una «v» suelta debe poder escribirse).
         if (key.Modifiers.HasFlag(ConsoleModifiers.Alt) && view == View.Descargas && (key.Key == ConsoleKey.V || key.KeyChar is 'v' or 'V')) { await PreviewAsync(); return; }
+        if (key.Modifiers.HasFlag(ConsoleModifiers.Alt) && (key.Key == ConsoleKey.Y || key.KeyChar is 'y' or 'Y')) { CopyLink(); return; }
+        if (key.Modifiers.HasFlag(ConsoleModifiers.Alt) && view is View.Buscar or View.Compartidos && (key.Key == ConsoleKey.S || key.KeyChar is 's' or 'S')) { CycleSort(); return; }
 
         switch (key.Key)
         {

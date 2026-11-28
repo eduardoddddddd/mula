@@ -32,6 +32,10 @@ sealed partial class App
         new("cancelar", "", "Cancelar la selección (borra los temporales)", _ => DeleteSelectedAsync(View.Descargas)),
         new("limpiar", "", "Quitar completados de la lista (conserva el archivo)", _ => ClearCompletedAsync()),
         new("vista", "", "Modo secuencial y vista previa por HTTP de la selección (Alt+V)", _ => PreviewAsync()),
+        new("filtrar", "[texto !excluir >100m <4g]", "Filtrar Buscar o Compartidos (sin nada, quita el filtro)", a => { Filter(a); return Task.CompletedTask; }, Aliases: ["filtro"]),
+        new("ordenar", "[fuentes | tamaño | nombre]", "Ordenar Buscar o Compartidos (Alt+S cambia)", a => { CycleSort(a); return Task.CompletedTask; }),
+        new("copiar", "", "Copiar el enlace ed2k de la fila al portapapeles de tu equipo (Alt+Y)", _ => { CopyLink(); return Task.CompletedTask; }),
+        new("vigilar", "[\"consulta\" --min X --max Y --ext a,b | borrar n]", "Búsquedas que se repiten solas y añaden lo nuevo; sin nada, las lista", WatchAsync),
         new("conectar", "[ip:puerto]", "Conectar al servidor seleccionado o al indicado", ConnectServerAsync),
         new("desconectar", "", "Cerrar la sesión eD2k", _ => Run("Desconectando…", async c => { await c.DisconnectServerAsync(life.Token); return "Desconectado de eD2k."; })),
         new("servidor", "<ip:puerto> [nombre]", "Añadir un servidor", AddServerAsync, false),
@@ -127,6 +131,77 @@ sealed partial class App
         });
     }
 
+    // ---------- Filtro, orden y copiar ----------
+
+    private void Filter(string text)
+    {
+        if (view is not (View.Buscar or View.Compartidos)) { Say("/filtrar sirve en Buscar y en Compartidos.", Tone.Warn); return; }
+        var parsed = Mula.Ed2k.Share.TextFilter.Parse(text);
+        if (parsed is null) { filters.Remove(view); Say("Filtro quitado.", Tone.Info); }
+        else { filters[view] = (text.Trim(), parsed); Say($"Filtro «{text.Trim()}»: {Count(view)} filas. /filtrar sin nada lo quita.", Tone.Ok); }
+        selectedIndex[view] = 0;
+        selectedKey[view] = null;
+    }
+
+    private static readonly string[] SortModes = ["", "fuentes", "tamaño", "nombre"];
+
+    private void CycleSort(string? mode = null)
+    {
+        if (view is not (View.Buscar or View.Compartidos)) { Say("Se puede ordenar en Buscar y en Compartidos.", Tone.Warn); return; }
+        string next = mode is { Length: > 0 } m ? SortModes.FirstOrDefault(s => s.Length > 0 && s.StartsWith(m.Trim().ToLowerInvariant()[..Math.Min(3, m.Trim().Length)], StringComparison.Ordinal)) ?? ""
+            : SortModes[(Array.IndexOf(SortModes, sortBy.GetValueOrDefault(view, "")) + 1) % SortModes.Length];
+        sortBy[view] = next;
+        Say(next.Length == 0 ? "Orden original." : $"Ordenado por {next}{(view == View.Compartidos && next == "fuentes" ? " (subido)" : "")}.", Tone.Info);
+    }
+
+    private void CopyLink()
+    {
+        int i = Selected(view);
+        string? link = i < 0 ? null : view switch
+        {
+            View.Descargas => downloads[i].Detail.Link is { Length: > 0 } l ? l : $"ed2k://|file|{Uri.EscapeDataString(downloads[i].Name)}|{downloads[i].Size}|{downloads[i].Hash}|/",
+            View.Buscar => $"ed2k://|file|{Uri.EscapeDataString(results[i].Name)}|{results[i].Size}|{results[i].Hash}|/",
+            View.Compartidos => shared[i].Ed2kLink is { Length: > 0 } s ? s : $"ed2k://|file|{Uri.EscapeDataString(shared[i].Name)}|{shared[i].Size}|{shared[i].Hash}|/",
+            _ => null,
+        };
+        if (link is null) { Say("Nada que copiar en esta vista.", Tone.Warn); return; }
+        term.CopyToClipboard(link);
+        Say("Enlace copiado al portapapeles de tu terminal (OSC 52).", Tone.Ok);
+    }
+
+    // ---------- Vigiladas ----------
+
+    private Task WatchAsync(string args)
+    {
+        if (!engine.IsOwn) { Say("Las búsquedas vigiladas son del motor propio de mula.", Tone.Warn); return Task.CompletedTask; }
+        args = args.Trim();
+        if (args.Length == 0)
+            return Run("Leyendo vigiladas…", async c =>
+            {
+                var reply = await c.RequestAsync(new(0xF2), life.Token);
+                var lines = reply.Tags.Where(t => t.Name == 0x2E5).Select(t => t.String).ToList();
+                return lines.Count == 0 ? "No hay búsquedas vigiladas. /vigilar \"consulta\" [--min 700m] [--max 4g] [--ext mkv,mp4]" : string.Join("  ·  ", lines);
+            });
+        if (args.StartsWith("borrar ", StringComparison.OrdinalIgnoreCase) && int.TryParse(args[7..].Trim(), out int id))
+            return Run("Borrando…", async c => (await c.RequestAsync(new(0xF3, EcTag.Integer(0x2E6, (ulong)id)), life.Token)).Find(0)?.String);
+        string query;
+        string rest;
+        if (args[0] == '"' && args.IndexOf('"', 1) is var close and > 0) { query = args[1..close]; rest = args[(close + 1)..]; }
+        else { int dash = args.IndexOf(" --", StringComparison.Ordinal); query = dash < 0 ? args : args[..dash]; rest = dash < 0 ? "" : args[dash..]; }
+        var tags = new List<EcTag> { EcTag.Text(0, query.Trim()) };
+        var parts = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i + 1 < parts.Length; i++)
+        {
+            switch (parts[i])
+            {
+                case "--min" when Mula.Ed2k.Share.SizeText.Parse(parts[i + 1]) is { } min: tags.Add(EcTag.Integer(0x2E0, (ulong)min)); i++; break;
+                case "--max" when Mula.Ed2k.Share.SizeText.Parse(parts[i + 1]) is { } max: tags.Add(EcTag.Integer(0x2E1, (ulong)max)); i++; break;
+                case "--ext": tags.Add(EcTag.Text(0x2E2, parts[i + 1])); i++; break;
+            }
+        }
+        return Run("Guardando…", async c => (await c.RequestAsync(new(0xF1, [.. tags]), life.Token)).Find(0)?.String);
+    }
+
     private Task PreviewAsync()
     {
         if (!engine.IsOwn) { Say("La vista previa es del motor propio de mula.", Tone.Warn); return Task.CompletedTask; }
@@ -217,6 +292,7 @@ sealed partial class App
             if (searches.Current is { } old) old.SelectedKey = selectedKey.GetValueOrDefault(View.Buscar);
             int before = searches.Tabs.Count;
             searches.Start(text, kind);
+            searchFinished = false;
             lastKind = kind;
             marks[View.Buscar].Clear();
             selectedKey[View.Buscar] = null; selectedIndex[View.Buscar] = 0; scrollTop[View.Buscar] = 0;
