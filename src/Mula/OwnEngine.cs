@@ -21,7 +21,7 @@ sealed class OwnEngine : IAsyncDisposable
 {
     public const string Version = "mula 0.3";
 
-    private sealed record Saved(string Link, bool Paused, string? FinalPath);
+    private sealed record Saved(string Link, bool Paused, string? FinalPath, bool Sequential = false);
 
     private sealed class Item(Ed2kFileLink link, uint ecId)
     {
@@ -31,6 +31,8 @@ sealed class OwnEngine : IAsyncDisposable
         public bool Paused;
         /// <summary>Falta de espacio al reservar, escribir o mover: estado EC 5 («Sin espacio»).</summary>
         public bool NoSpace;
+        /// <summary>Modo secuencial para la vista previa (/vista).</summary>
+        public bool Sequential;
         public string? FinalPath;
         public string? Error;
         public PartFile? File;
@@ -50,6 +52,7 @@ sealed class OwnEngine : IAsyncDisposable
     private readonly CreditStore credits;
     private readonly RateLimiter downLimiter = new();
     private Ed2kUploadServer? uploads;
+    private PreviewServer? preview;
     private KadNode? kad;
     private uint nextEcId = 1;
     private uint limitDown, limitUp;
@@ -88,6 +91,7 @@ sealed class OwnEngine : IAsyncDisposable
         catch (SocketException) { Console.Error.WriteLine($"mula servicio: el puerto EC {profile.EcPort} ya está ocupado (¿otro motor en marcha?)."); return 1; }
         engine.Log($"Motor propio en marcha · EC 127.0.0.1:{profile.EcPort} · completos en {profile.IncomingDir}");
         engine.StartUploads();
+        engine.StartPreview();
         await engine.LoadListAsync();
         _ = Task.Run(engine.KadLoopAsync);
         _ = Task.Run(engine.ShareLoopAsync);
@@ -139,6 +143,21 @@ sealed class OwnEngine : IAsyncDisposable
             Log($"Subida: escuchando en TCP {server.Port}, {server.Slots} huecos{(limitUp > 0 ? $", límite {limitUp} KiB/s" : "")}");
         }
         catch (SocketException e) { Log($"Subida: no puedo escuchar en TCP {profile.TcpPort} ({e.Message}); solo se descargará."); }
+    }
+
+    /// <summary>Vista previa por HTTP (PreviewBind:PreviewPort de mula.conf; 0 la desactiva).</summary>
+    private void StartPreview()
+    {
+        if (profile.PreviewPort <= 0) return;
+        try
+        {
+            var server = new PreviewServer(hash => items.GetValueOrDefault(hash)?.File as IShareable ?? library.Get(Convert.FromHexString(hash)),
+                profile.PreviewBind, profile.PreviewPort);
+            server.Start();
+            preview = server;
+            Log($"Vista previa: http://{profile.PreviewBind}:{server.Port}/preview/<hash>");
+        }
+        catch (SocketException e) { Log($"Vista previa: no puedo escuchar en {profile.PreviewBind}:{profile.PreviewPort} ({e.Message})."); }
     }
 
     /// <summary>Una fuente nos llama para darnos hueco: la conexión pasa a la descarga que la tenga en cola.</summary>
@@ -328,7 +347,7 @@ sealed class OwnEngine : IAsyncDisposable
         {
             try
             {
-                var item = new Item((Ed2kFileLink)Ed2kLink.Parse(s.Link), nextEcId++) { Paused = s.Paused, FinalPath = s.FinalPath };
+                var item = new Item((Ed2kFileLink)Ed2kLink.Parse(s.Link), nextEcId++) { Paused = s.Paused, FinalPath = s.FinalPath, Sequential = s.Sequential };
                 items[item.Link.HashHex] = item;
                 if (!item.Complete) await OpenAsync(item);
             }
@@ -350,7 +369,7 @@ sealed class OwnEngine : IAsyncDisposable
         await listGate.WaitAsync();
         try
         {
-            var list = items.Values.OrderBy(i => i.EcId).Select(i => new Saved(i.Link.ToString(), i.Paused, i.FinalPath)).ToList();
+            var list = items.Values.OrderBy(i => i.EcId).Select(i => new Saved(i.Link.ToString(), i.Paused, i.FinalPath, i.Sequential)).ToList();
             string temp = ListPath + ".tmp";
             await File.WriteAllTextAsync(temp, JsonSerializer.Serialize(list, new JsonSerializerOptions { WriteIndented = true }));
             File.Move(temp, ListPath, overwrite: true);
@@ -389,6 +408,7 @@ sealed class OwnEngine : IAsyncDisposable
     private async Task OpenAsync(Item item)
     {
         item.File = await PartFile.OpenAsync(item.Link, profile.TempDir);
+        item.File.Sequential = item.Sequential;
         library.Add(item.File); // se comparten sus partes verificadas
         if (!item.Paused) Start(item);
     }
@@ -408,6 +428,7 @@ sealed class OwnEngine : IAsyncDisposable
                 if (file is null)
                 {
                     file = item.File = await PartFile.OpenAsync(item.Link, profile.TempDir);
+                    file.Sequential = item.Sequential;
                     library.Add(file);
                 }
                 // Kad tarda unos segundos en arrancar y el gestor lo necesita para buscar fuentes.
@@ -612,6 +633,24 @@ sealed class OwnEngine : IAsyncDisposable
                 return Ok();
             }
             case 0x08: return Ok();
+            case 0xF0: // propia: modo secuencial / vista previa de la selección (0x2FE = 1 activa, 0 desactiva; sin ella, alterna)
+            {
+                var chosen = Selected(request).Where(i => !i.Complete).ToList();
+                if (chosen.Count == 0) return Fail("Selecciona una descarga sin terminar.");
+                ulong? want = request.Find(0x2FE)?.Number;
+                foreach (var i in chosen)
+                {
+                    i.Sequential = want is null ? !i.Sequential : want == 1;
+                    if (i.File is { } f) f.Sequential = i.Sequential;
+                }
+                await SaveListAsync();
+                var on = chosen.Where(i => i.Sequential).ToList();
+                string text = on.Count == 0 ? "Modo secuencial desactivado: vuelve a pedir primero las partes más raras."
+                    : preview is null ? "Modo secuencial activado (la vista previa por HTTP está desactivada en mula.conf)."
+                    : on.Count == 1 ? $"Modo secuencial: ábrelo en un reproductor cuando lleve un 2-3 %: {preview.UrlFor(on[0].Link)}"
+                    : $"Modo secuencial en {on.Count} descargas; la dirección de cada una sale en su ficha.";
+                return new(1, EcTag.Text(0, text));
+            }
             case 0x2f: case 0x30: case 0x31:
                 return Fail("El motor propio de mula usa solo Kad: no hay servidores eD2k.");
             default:
@@ -665,6 +704,9 @@ sealed class OwnEngine : IAsyncDisposable
                 EcTag.Integer(0x2F4, (ulong)(status?.Queued ?? 0)),
                 EcTag.Integer(0x2F5, (ulong)(status?.Corrupted ?? 0)),
                 .. i.Error is { } error ? [EcTag.Text(0x2F6, error)] : Array.Empty<EcTag>(),
+                .. i.Manager?.Warning is { } warning ? [EcTag.Text(0x2F7, warning)] : Array.Empty<EcTag>(),
+                .. i.Sequential && preview is not null ? [EcTag.Text(0x2FD, preview.UrlFor(i.Link))] : Array.Empty<EcTag>(),
+                EcTag.Integer(0x2FE, i.Sequential ? 1ul : 0),
             ]
         };
     }
@@ -682,6 +724,7 @@ sealed class OwnEngine : IAsyncDisposable
         var tags = new List<EcTag> { new EcTag(0x31e, 9, r.Hash), EcTag.Text(0x301, r.Name), EcTag.Integer(0x303, r.Size), EcTag.Integer(0x30a, r.Sources), EcTag.Integer(0x30d, 0) };
         if (library.Get(r.Hash) is { IsComplete: true }) tags.Add(EcTag.Integer(0x2FA, 1));
         if (MediaText(r) is { } media) tags.Add(EcTag.Text(0x2F8, media));
+        if (FakeCheck.SuspiciousResult(r.Name, r.Size, r.Tags, r.Sources, r.Nodes, r.PublishInfo) is { } why) tags.Add(EcTag.Text(0x2F9, why));
         if (r.PublishInfo != 0)
             tags.Add(EcTag.Text(0x2FB, $"{r.PublishInfo >> 24} nombres · {(r.PublishInfo >> 16) & 0xFF} publicadores · confianza {(r.PublishInfo & 0xFFFF) / 100.0:0.00}"));
         return new EcTag(0x700, 9, r.Hash, [.. tags]);
@@ -746,6 +789,7 @@ sealed class OwnEngine : IAsyncDisposable
             if (item.File is { } f) await f.DisposeAsync();
         }
         if (uploads is not null) await uploads.DisposeAsync();
+        if (preview is not null) await preview.DisposeAsync();
         credits.Save();
         if (kad is { Table.Count: > 0 }) NodesDat.Write(NodesPath, kad.Table.All());
         kad?.Dispose();
@@ -754,7 +798,8 @@ sealed class OwnEngine : IAsyncDisposable
 
 /// <summary>Perfil del motor propio: <c>~/.mula/motor/mula.conf</c> con el mismo formato clave=valor que amule.conf.</summary>
 sealed record OwnProfile(string Root, int EcPort, string EcPasswordHash, string IncomingDir, string TempDir, int KadPort, string? AmuleNodesDat,
-    int TcpPort, uint MaxDownload, uint MaxUpload, int UploadSlots, IReadOnlyList<string> SharedDirs, string? AmuleKnownMet)
+    int TcpPort, uint MaxDownload, uint MaxUpload, int UploadSlots, IReadOnlyList<string> SharedDirs, string? AmuleKnownMet,
+    IPAddress PreviewBind, int PreviewPort)
 {
     public const int DefaultEcPort = 60780;
     public static string DefaultRoot => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".mula", "motor");
@@ -797,6 +842,7 @@ sealed record OwnProfile(string Root, int EcPort, string EcPasswordHash, string 
         if (Value("MaxUpload") == "") missing.Add("MaxUpload=0");
         if (Value("UploadSlots") == "") missing.Add("UploadSlots=6");
         if (Value("SharedDirs") == "") missing.Add("SharedDirs=");
+        if (Value("PreviewPort") == "") missing.AddRange(["# Vista previa por HTTP del modo secuencial (/vista); PreviewPort=0 la desactiva", "PreviewBind=127.0.0.1", "PreviewPort=60790"]);
         if (missing.Count > 0)
         {
             File.AppendAllLines(conf, ["# Subida (fase 6): puerto TCP (ábrelo en el router para ser HighID), límites en KiB/s (0 = sin límite), huecos y carpetas extra separadas por ;", .. missing]);
@@ -811,7 +857,9 @@ sealed record OwnProfile(string Root, int EcPort, string EcPasswordHash, string 
             uint.TryParse(Value("MaxDownload"), out uint md) ? md : 0,
             uint.TryParse(Value("MaxUpload"), out uint mu) ? mu : 0,
             int.TryParse(Value("UploadSlots"), out int us) && us > 0 ? us : 6,
-            shared, knownMet is not null && File.Exists(knownMet) ? knownMet : null);
+            shared, knownMet is not null && File.Exists(knownMet) ? knownMet : null,
+            IPAddress.TryParse(Value("PreviewBind"), out var bind) ? bind : IPAddress.Loopback,
+            int.TryParse(Value("PreviewPort"), out int pp) ? pp : 0);
         Directory.CreateDirectory(profile.IncomingDir);
         Directory.CreateDirectory(profile.TempDir);
         return profile;

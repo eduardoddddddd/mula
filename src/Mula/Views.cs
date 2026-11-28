@@ -324,7 +324,8 @@ sealed partial class App
         new("Velocidad", 11, true, 4, d => d.SpeedText, d => d.Speed > 0 ? Theme.Info : Theme.Muted),
         new("Fuentes", 7, true, 1, d => d.Sources.ToString()),
         new("Restante", 10, true, 2, d => d.EtaText, _ => Theme.Muted),
-        new("Estado", 12, false, 6, d => d.StateText, StateColor),
+        new("Estado", 12, false, 6, d => (d.Detail.Warning is not null ? "⚠ " : d.Detail.Sequential ? "▶ " : "") + d.StateText,
+            d => d.Detail.Warning is not null ? Theme.Warn : StateColor(d)),
     ], "Cola vacía. Pega un enlace ed2k:// o escribe algo para buscar.");
 
     private void SearchTable(List<Line> output, int w, int height)
@@ -428,7 +429,7 @@ sealed partial class App
                 if (d.State is 4 or 5 && x.ErrorText is { } error) lines.Add(Field("Error", error, Theme.Error));
                 else if (x.Warning is { } warn) lines.Add(Field("Aviso", "⚠ " + warn, Theme.Warn));
                 else lines.Add(Field("Fuentes", sources));
-                lines.Add(Field("Enlace", link, Theme.Muted));
+                lines.Add(x.PreviewUrl is { } url ? Field("Vista previa", url, Theme.Info) : Field("Enlace", link, Theme.Muted));
                 return lines;
             }
             case View.Descargas:

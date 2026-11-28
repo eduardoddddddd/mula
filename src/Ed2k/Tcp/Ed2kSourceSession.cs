@@ -42,6 +42,8 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
     /// <summary>Pedirle sus fuentes (OP_REQUESTSOURCES) si lo soporta. La respuesta llega por <see cref="OnSources"/>.</summary>
     public bool AskForSources { get; init; }
     public Action<IReadOnlyList<Ed2kSource>>? OnSources { get; init; }
+    /// <summary>Nombre con el que la fuente comparte el archivo (OP_REQFILENAMEANSWER), para detectar falsos.</summary>
+    public Action<string>? OnName { get; init; }
 
     private sealed class Pending(BlockRange range)
     {
@@ -81,6 +83,11 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
             if (p.Opcode == Ed2kOp.ReqFileNameAnswer)
             {
                 gotName = true;
+                if (OnName is { } onName && p.Payload.Length >= 18)
+                {
+                    int length = BinaryPrimitives.ReadUInt16LittleEndian(p.Payload.AsSpan(16));
+                    if (18 + length <= p.Payload.Length) onName(System.Text.Encoding.UTF8.GetString(p.Payload, 18, length));
+                }
                 if (onePart) available = Enumerable.Repeat(true, file.PartCount).ToArray();
             }
             else available = ParseStatus(p.Payload, file.PartCount);

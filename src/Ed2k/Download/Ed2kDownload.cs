@@ -69,6 +69,35 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
 
     public IReadOnlyCollection<SourceInfo> Sources => sources.Values.ToList();
 
+    private readonly ConcurrentDictionary<string, string> reportedNames = new();
+    private string? magicWarning;
+
+    /// <summary>Nombres con los que lo comparten las fuentes (OP_REQFILENAMEANSWER), una vez por fuente.</summary>
+    public IReadOnlyCollection<string> ReportedNames => reportedNames.Values.ToList();
+
+    /// <summary>Aviso anti-fakes: la cabecera no cuadra con la extensión, o la mayoría de las fuentes le dan otro nombre.</summary>
+    public string? Warning => magicWarning ?? FakeCheck.NameMismatch(file.Link.Name, reportedNames.Values.ToList());
+
+    /// <summary>Al terminar el bloque 0 se leen sus primeros bytes y se comparan con la firma de la extensión.</summary>
+    private void CheckHeader(long blockStart)
+    {
+        if (blockStart != 0) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var head = new byte[(int)Math.Min(64, file.Link.Size)];
+                await file.ReadAsync(0, head);
+                if (FakeCheck.MagicMismatch(file.Link.Name, head) is { } why)
+                {
+                    magicWarning = why;
+                    Log?.Invoke($"⚠ Posible falso: {why}");
+                }
+            }
+            catch (Exception e) when (e is IOException or ObjectDisposedException) { }
+        });
+    }
+
     public bool AddSource(Ed2kSource source, string origin = "")
     {
         var info = sources.GetOrAdd(source.Key, _ => new SourceInfo(source) { Origin = origin });
@@ -92,6 +121,7 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
     public async Task<bool> RunAsync(CancellationToken token)
     {
         file.Availability = PartAvailability;
+        file.OnBlockDone = CheckHeader;
         foreach (var saved in file.SavedSources)
             if (ParseSaved(saved) is { } source) AddSource(source, "guardada");
         var running = new Dictionary<Task<SourceResult>, SourceInfo>();
@@ -207,6 +237,7 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
         MyTcpPort = AdvertisedTcpPort?.Invoke() ?? MyTcpPort,
         Limiter = Limiter,
         OnHello = h => info.PeerHash = h.UserHash,
+        OnName = name => reportedNames[info.Source.Key] = name,
         OnStatus = a => info.LastAvailable = a,
         OnData = n =>
         {

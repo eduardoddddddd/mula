@@ -341,6 +341,7 @@ try
     await Phase6.RunAsync(Check, tempRoot, big, content);
     await Fixes6.RunAsync(Check, tempRoot, big, content);
     await Block1.RunAsync(Check, tempRoot, content);
+    await Block3.RunAsync(Check, tempRoot, big, content);
 }
 finally
 {

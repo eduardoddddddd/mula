@@ -31,6 +31,7 @@ sealed partial class App
         new("reanudar", "", "Reanudar la selección", _ => PauseAsync(false)),
         new("cancelar", "", "Cancelar la selección (borra los temporales)", _ => DeleteSelectedAsync(View.Descargas)),
         new("limpiar", "", "Quitar completados de la lista (conserva el archivo)", _ => ClearCompletedAsync()),
+        new("vista", "", "Modo secuencial y vista previa por HTTP de la selección (Alt+V)", _ => PreviewAsync()),
         new("conectar", "[ip:puerto]", "Conectar al servidor seleccionado o al indicado", ConnectServerAsync),
         new("desconectar", "", "Cerrar la sesión eD2k", _ => Run("Desconectando…", async c => { await c.DisconnectServerAsync(life.Token); return "Desconectado de eD2k."; })),
         new("servidor", "<ip:puerto> [nombre]", "Añadir un servidor", AddServerAsync, false),
@@ -123,6 +124,19 @@ sealed partial class App
                 Say(string.Join(" · ", new[] { $"{added} añadidos" }.Concat(others)) + ".", added == links.Length ? Tone.Ok : Tone.Warn);
             }
             return null;
+        });
+    }
+
+    private Task PreviewAsync()
+    {
+        if (!engine.IsOwn) { Say("La vista previa es del motor propio de mula.", Tone.Warn); return Task.CompletedTask; }
+        var targets = Targets(View.Descargas);
+        var hashes = downloads.Where(d => targets.Contains(d.Hash) && !d.IsComplete).Select(d => d.Hash).ToList();
+        if (hashes.Count == 0) { Say("Selecciona una descarga sin terminar.", Tone.Warn); return Task.CompletedTask; }
+        return Run("Cambiando el modo…", async c =>
+        {
+            var reply = await c.RequestAsync(new(0xF0, [.. hashes.Select(h => new EcTag(0x300, 9, Convert.FromHexString(h)))]), life.Token);
+            return reply.Find(0)?.String ?? "Hecho.";
         });
     }
 

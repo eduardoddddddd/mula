@@ -281,6 +281,8 @@ sealed partial class App(Engine engine, bool autoStart)
         if (view == View.Buscar && ctrl && key.Key is ConsoleKey.LeftArrow or ConsoleKey.RightArrow) { SwitchSearchTab(key.Key == ConsoleKey.LeftArrow ? -1 : 1); return; }
         if (view == View.Buscar && key.Modifiers.HasFlag(ConsoleModifiers.Alt) && key.KeyChar is >= '1' and <= '9') { SelectSearchTab(key.KeyChar - '1'); return; }
         if (ctrl && key.Key == ConsoleKey.P || key.KeyChar == '\x10') { await TogglePauseAsync(); return; }
+        // Alt+letra para no robarle letras a la caja de entrada (una «v» suelta debe poder escribirse).
+        if (key.Modifiers.HasFlag(ConsoleModifiers.Alt) && view == View.Descargas && (key.Key == ConsoleKey.V || key.KeyChar is 'v' or 'V')) { await PreviewAsync(); return; }
 
         switch (key.Key)
         {

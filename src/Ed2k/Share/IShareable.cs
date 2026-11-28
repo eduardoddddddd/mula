@@ -12,6 +12,8 @@ public interface IShareable
     bool IsComplete { get; }
     bool HasPart(int part);
     Task ReadAsync(long offset, Memory<byte> buffer, CancellationToken token = default);
+    /// <summary>Bytes seguidos ya escritos a partir de <paramref name="offset"/> (para la vista previa por HTTP).</summary>
+    long AvailableFrom(long offset);
 }
 
 /// <summary>Archivo completo en disco, con su hashset ya calculado.</summary>
@@ -23,6 +25,7 @@ public sealed class CompleteFile(string path, Ed2kHashSet hashes) : IShareable
     public IReadOnlyList<byte[]>? PartHashes => hashes.PartHashes;
     public bool IsComplete => true;
     public bool HasPart(int part) => part >= 0 && part < PartCount;
+    public long AvailableFrom(long offset) => Math.Max(0, hashes.Size - offset);
 
     public async Task ReadAsync(long offset, Memory<byte> buffer, CancellationToken token = default)
     {

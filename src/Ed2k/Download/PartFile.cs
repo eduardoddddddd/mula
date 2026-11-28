@@ -39,6 +39,13 @@ public sealed class PartFile : IAsyncDisposable, Share.IShareable
     /// reiniciar sin esperar a Kad. Las mantiene el gestor de descargas.
     /// </summary>
     public IReadOnlyList<string> SavedSources { get; set; } = [];
+    /// <summary>
+    /// Modo secuencial (vista previa): primero el bloque inicial y el final (cabecera e índice: «moov» de MP4, «Cues» de MKV)
+    /// y luego las partes en orden 0, 1, 2… en vez de la más rara.
+    /// </summary>
+    public bool Sequential { get; set; }
+    /// <summary>Se llama con el inicio de cada bloque que se termina de escribir (el 0 sirve para mirar la cabecera).</summary>
+    public Action<long>? OnBlockDone { get; set; }
     /// <summary>Cuántas fuentes tienen cada parte (lo pone el gestor de descargas). Sin él, se elige al azar.</summary>
     public Func<int, int>? Availability { get; set; }
 
@@ -176,6 +183,11 @@ public sealed class PartFile : IAsyncDisposable, Share.IShareable
             if (partHashes is null) return null;
             bool Free(BlockRange b) => !doneBlocks.Contains(b.Start) && !reserved.ContainsKey(b.Start);
             var candidates = Enumerable.Range(0, PartCount).Where(i => !partDone[i] && i < available.Count && available[i]).ToList();
+            if (Sequential && SequentialPick(candidates, Free) is { } ordered)
+            {
+                reserved[ordered.Start] = 1;
+                return ordered;
+            }
             var started = candidates.Where(i => BlocksOf(i).Any(b => !Free(b)) && BlocksOf(i).Any(Free));
             int? part = started.Cast<int?>().FirstOrDefault();
             if (part is null)
@@ -192,6 +204,38 @@ public sealed class PartFile : IAsyncDisposable, Share.IShareable
             var block = BlocksOf(part.Value).First(Free);
             reserved[block.Start] = 1;
             return block;
+        }
+    }
+
+    /// <summary>Con el cerrojo tomado: bloque inicial, bloque final y luego el primer bloque libre en orden.</summary>
+    private BlockRange? SequentialPick(List<int> candidates, Func<BlockRange, bool> free)
+    {
+        if (candidates.Count == 0) return null;
+        int last = Enumerable.Range(0, PartCount).Last(i => PartLength(i) > 0);
+        var first = BlocksOf(0).First();
+        if (candidates.Contains(0) && free(first)) return first;
+        var tail = BlocksOf(last).Last();
+        if (candidates.Contains(last) && free(tail)) return tail;
+        foreach (int part in candidates.Order())
+            if (BlocksOf(part).FirstOrDefault(free) is { } block) return block;
+        return null;
+    }
+
+    /// <summary>Bytes seguidos ya escritos (verificados o no) a partir de <paramref name="offset"/>.</summary>
+    public long AvailableFrom(long offset)
+    {
+        lock (gate)
+        {
+            long at = offset;
+            while (at < Link.Size)
+            {
+                int part = (int)(at / Ed2kHash.PartSize);
+                if (partDone[part]) { at = part * Ed2kHash.PartSize + PartLength(part); continue; }
+                var block = BlockAt(part * Ed2kHash.PartSize + (at - part * Ed2kHash.PartSize) / Tcp.Ed2kOp.BlockSize * Tcp.Ed2kOp.BlockSize);
+                if (!doneBlocks.Contains(block.Start)) break;
+                at = block.End;
+            }
+            return Math.Max(0, at - offset);
         }
     }
 
@@ -257,6 +301,7 @@ public sealed class PartFile : IAsyncDisposable, Share.IShareable
         {
             Unreserve(block.Start);
             if (partDone[part] || !doneBlocks.Add(block.Start)) return null; // otra fuente lo terminó antes (modo final)
+            OnBlockDone?.Invoke(block.Start);
             if (!BlocksOf(part).All(b => doneBlocks.Contains(b.Start)) || partDone[part] || partHashes is null)
             {
                 if (++blocksSinceSave >= 20) { blocksSinceSave = 0; SaveLocked(); }
