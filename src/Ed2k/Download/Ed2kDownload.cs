@@ -25,6 +25,8 @@ public sealed class SourceInfo(Ed2kSource source)
     public DateTime LastSourceAsk { get; internal set; } = DateTime.MinValue;
     /// <summary>De dónde salió: «kad», «enlace», «intercambio»…</summary>
     public string Origin { get; internal set; } = "";
+    /// <summary>Hay una sesión con ella (saliente o entrante). Solo se cambia con el cerrojo del gestor.</summary>
+    internal bool Busy;
 }
 
 public sealed record DownloadStatus(long Done, long Size, int PartsDone, int Parts, double Speed, long Corrupted,
@@ -51,6 +53,11 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
     public TimeSpan ReplyTimeout { get; init; } = TimeSpan.FromSeconds(30);
     public Action<string>? Log { get; init; }
     public ushort MyTcpPort { get; init; }
+    /// <summary>
+    /// Puerto que anunciamos, consultado en cada sesión (el motor devuelve 0 mientras la prueba de cortafuegos diga que no
+    /// somos accesibles). Si no se da, se usa <see cref="MyTcpPort"/>.
+    /// </summary>
+    public Func<ushort>? AdvertisedTcpPort { get; init; }
     public RateLimiter? Limiter { get; init; }
     /// <summary>Datos recibidos de un cliente (para sus créditos).</summary>
     public Action<byte[], int>? OnPeerData { get; init; }
@@ -86,7 +93,11 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
         var running = new Dictionary<Task<SourceResult>, SourceInfo>();
         // Las sesiones tienen su propio token: al completarse el archivo se cortan sin esperar a la fuente más lenta.
         using var sessions = CancellationTokenSource.CreateLinkedTokenSource(token);
-        runToken = sessions.Token;
+        lock (gate)
+        {
+            accepting = true;
+            acceptToken = sessions.Token;
+        }
         try
         {
             while (!file.IsComplete)
@@ -99,8 +110,13 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
                              .OrderBy(s => s.State == SourceState.Queued ? s.QueueRank ?? uint.MaxValue : 0).ToList())
                 {
                     if (running.Count >= MaxConnections) break;
-                    if (running.ContainsValue(info)) continue;
-                    info.State = SourceState.Connecting;
+                    lock (gate)
+                    {
+                        // Puede habernos llamado ella misma para darnos hueco (TryAcceptGrantAsync).
+                        if (info.Busy) continue;
+                        info.Busy = true;
+                        info.State = SourceState.Connecting;
+                    }
                     running[Task.Run(() => RunSourceAsync(info, sessions.Token), sessions.Token)] = info;
                 }
 
@@ -118,9 +134,18 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
         }
         finally
         {
-            runToken = CancellationToken.None;
+            Task[] inbound;
+            lock (gate)
+            {
+                // A partir de aquí no entra ninguna sesión entrante; las que haya se esperan antes de soltar el PartFile.
+                accepting = false;
+                inbound = [.. grants];
+            }
             sessions.Cancel();
             foreach (var t in running.Keys) { try { await t; } catch (Exception) { } }
+            foreach (var t in inbound) { try { await t; } catch (Exception) { } }
+            lock (gate)
+                foreach (var info in running.Values) { info.Busy = false; if (info.State is SourceState.Connecting or SourceState.Downloading) info.State = SourceState.Waiting; }
             file.Save();
         }
     }
@@ -174,7 +199,7 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
             if (list.Count > 0) Log?.Invoke($"Intercambio de fuentes: {info.Source.Key} nos pasa {list.Count} ({added} nuevas)");
         },
         ReplyTimeout = ReplyTimeout,
-        MyTcpPort = MyTcpPort,
+        MyTcpPort = AdvertisedTcpPort?.Invoke() ?? MyTcpPort,
         Limiter = Limiter,
         OnHello = h => info.PeerHash = h.UserHash,
         OnStatus = a => info.LastAvailable = a,
@@ -190,28 +215,50 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
 
     private Task<SourceResult> RunSourceAsync(SourceInfo info, CancellationToken token) => Session(info).RunAsync(QueueWait, token);
 
-    private CancellationToken runToken = CancellationToken.None;
+    private readonly Lock gate = new();
+    private readonly List<Task> grants = [];
+    private bool accepting;
+    private CancellationToken acceptToken;
 
     /// <summary>
     /// Una fuente que nos tenía en cola nos llama para darnos hueco (ACCEPTUPLOADREQ en una conexión entrante).
-    /// Si es de esta descarga y no hay ya una sesión con ella, se baja por esa conexión. Devuelve false si no es nuestra.
+    /// Si es de esta descarga y no hay ya una sesión con ella, se baja por esa conexión. Devuelve false si no es nuestra
+    /// o si <see cref="RunAsync"/> no está en marcha. <see cref="RunAsync"/> espera a estas sesiones antes de terminar.
     /// </summary>
     public async Task<bool> TryAcceptGrantAsync(Ed2kConnection conn, Ed2kHello peer, CancellationToken token)
     {
-        if (file.IsComplete || runToken == CancellationToken.None) return false;
-        var info = sources.Values.FirstOrDefault(s => s.State is SourceState.Queued or SourceState.Waiting && s.LastAvailable is not null
-            && ((s.PeerHash ?? s.Source.UserHash) is { } h && h.AsSpan().SequenceEqual(peer.UserHash)));
-        if (info is null) return false;
-        info.State = SourceState.Downloading;
-        using var both = CancellationTokenSource.CreateLinkedTokenSource(token, runToken);
-        var task = NewSession(info, ask: false).RunGrantedAsync(conn, peer, info.LastAvailable!, both.Token);
-        try { await task; } catch (Exception) { }
-        Settle(info, task);
-        return true;
+        SourceInfo? info;
+        CancellationToken run;
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (gate)
+        {
+            if (!accepting || file.IsComplete) return false;
+            info = sources.Values.FirstOrDefault(s => !s.Busy && s.State is SourceState.Queued or SourceState.Waiting && s.LastAvailable is not null
+                && ((s.PeerHash ?? s.Source.UserHash) is { } h && h.AsSpan().SequenceEqual(peer.UserHash)));
+            if (info is null) return false;
+            info.Busy = true;
+            info.State = SourceState.Downloading;
+            run = acceptToken;
+            grants.Add(finished.Task);
+        }
+        try
+        {
+            using var both = CancellationTokenSource.CreateLinkedTokenSource(token, run);
+            var task = NewSession(info, ask: false).RunGrantedAsync(conn, peer, info.LastAvailable!, both.Token);
+            try { await task; } catch (Exception) { }
+            Settle(info, task);
+            return true;
+        }
+        finally
+        {
+            lock (gate) grants.Remove(finished.Task);
+            finished.TrySetResult();
+        }
     }
 
     private void Settle(SourceInfo info, Task<SourceResult> task)
     {
+        lock (gate) info.Busy = false;
         var now = DateTime.UtcNow;
         if (task.IsCanceled) { info.State = SourceState.Waiting; return; }
         if (task.Exception?.GetBaseException() is { } e)

@@ -52,21 +52,50 @@ public sealed class PartFile : IAsyncDisposable, Share.IShareable
     public static async Task<PartFile> OpenAsync(Ed2kFileLink link, string directory)
     {
         Directory.CreateDirectory(directory);
-        string path = Path.Combine(directory, Sanitize(link.Name) + ".part");
-        var stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, 1 << 16, useAsync: true);
-        var file = new PartFile(link, path, stream);
-        if (File.Exists(file.StatePath))
+        // «nombre.part» si está libre o ya es de este archivo; si lo usa otro enlace con el mismo nombre (otro hash),
+        // «nombre.HASH8.part», para que no se pisen.
+        string plain = Path.Combine(directory, Sanitize(link.Name) + ".part");
+        string tagged = Path.Combine(directory, $"{Sanitize(link.Name)}.{link.HashHex[..8]}.part");
+        string path = File.Exists(tagged) || File.Exists(tagged + ".json") ? tagged
+            : !File.Exists(plain) && !File.Exists(plain + ".json") ? plain
+            : await StateHashAsync(plain + ".json") == link.HashHex ? plain : tagged;
+        FileStream stream;
+        try { stream = Open(path); }
+        catch (IOException) when (path == plain)
         {
-            var state = JsonSerializer.Deserialize<State>(await File.ReadAllTextAsync(file.StatePath));
-            if (state is null || state.Hash != link.HashHex || state.Size != link.Size)
-                throw new InvalidDataException($"{file.StatePath} es de otro archivo.");
-            if (state.PartHashes is { } hashes) file.partHashes = hashes.Select(Convert.FromHexString).ToList();
-            for (int i = 0; i < Math.Min(state.DoneParts.Length, file.PartCount); i++) file.partDone[i] |= state.DoneParts[i] == '1';
-            foreach (var b in state.DoneBlocks) file.doneBlocks.Add(b);
-            file.CorruptedBytes = state.Corrupted;
+            path = tagged; // otra descarga de este proceso lo tiene abierto y aún no ha guardado su estado
+            stream = Open(path);
         }
-        if (stream.Length != link.Size) stream.SetLength(link.Size);
-        return file;
+        try
+        {
+            var file = new PartFile(link, path, stream);
+            if (File.Exists(file.StatePath))
+            {
+                var state = JsonSerializer.Deserialize<State>(await File.ReadAllTextAsync(file.StatePath));
+                if (state is null || state.Hash != link.HashHex || state.Size != link.Size)
+                    throw new InvalidDataException($"{file.StatePath} es de otro archivo.");
+                if (state.PartHashes is { } hashes) file.partHashes = hashes.Select(Convert.FromHexString).ToList();
+                for (int i = 0; i < Math.Min(state.DoneParts.Length, file.PartCount); i++) file.partDone[i] |= state.DoneParts[i] == '1';
+                foreach (var b in state.DoneBlocks) file.doneBlocks.Add(b);
+                file.CorruptedBytes = state.Corrupted;
+            }
+            if (stream.Length != link.Size) stream.SetLength(link.Size);
+            return file;
+        }
+        catch
+        {
+            // Sin esto el .part quedaría bloqueado hasta que el recolector cerrase el FileStream.
+            await stream.DisposeAsync();
+            throw;
+        }
+
+        static FileStream Open(string p) => new(p, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, 1 << 16, useAsync: true);
+    }
+
+    private static async Task<string?> StateHashAsync(string statePath)
+    {
+        try { return File.Exists(statePath) ? JsonSerializer.Deserialize<State>(await File.ReadAllTextAsync(statePath))?.Hash : null; }
+        catch (Exception e) when (e is JsonException or IOException) { return null; }
     }
 
     public static string Sanitize(string name)

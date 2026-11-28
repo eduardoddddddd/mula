@@ -71,6 +71,7 @@ public sealed class SharedLibrary
                 seen.Add(info.FullName);
 
                 Ed2kHashSet? hashes = null;
+                bool fresh = false;
                 if (cache.TryGetValue(info.FullName, out var c) && c.Size == info.Length && c.MTime == mtime) hashes = FromEntry(c);
                 if (hashes is null && imported.FirstOrDefault(k => k.Size == info.Length && k.Name.Equals(info.Name, StringComparison.OrdinalIgnoreCase)
                                                                     && Math.Abs(k.MTime - mtime) <= 7200) is { } k)
@@ -80,6 +81,7 @@ public sealed class SharedLibrary
                 }
                 if (hashes is null)
                 {
+                    fresh = true;
                     Hashing = true;
                     var one = Stopwatch.StartNew();
                     try
@@ -100,7 +102,9 @@ public sealed class SharedLibrary
                 found.Add(entry);
                 cache[info.FullName] = entry;
                 Add(new CompleteFile(info.FullName, hashes));
-                if (computed > 0 && computed % 5 == 0) SaveCache(cachePath, found);
+                // Cada 5 hashes nuevos se guarda la caché entera (lo que había más lo nuevo): si el escaneo se corta, no se
+                // pierde nada. La lista final (solo lo que existe) se guarda al terminar.
+                if (fresh && computed % 5 == 0) SaveCache(cachePath, cache.Values.ToList());
             }
             Hashing = false;
             foreach (var gone in files.Values.OfType<CompleteFile>().Where(f => !seen.Contains(f.LocalPath!)).ToList()) Remove(gone);

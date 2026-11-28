@@ -28,6 +28,8 @@ sealed class FakeUploader : IAsyncDisposable
     public bool[]? Available { get; init; }
     public TimeSpan DelayPerPacket { get; init; }
     public bool SawObfuscation { get; private set; }
+    public Ed2kHello? LastHello { get; private set; }
+    public int SetReqFileIdCount;
     public long BytesSent;
     public int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
     public Ed2kFileLink Link => new("prueba.bin", data.Length, hashes.FileHash);
@@ -95,6 +97,7 @@ sealed class FakeUploader : IAsyncDisposable
             switch (op)
             {
                 case Ed2kOp.Hello:
+                    LastHello = Ed2kHello.Parse(payload, isHello: true);
                     await Send(Ed2kOp.EdonkeyProt, Ed2kOp.HelloAnswer, Ed2kHello.Mine(UserHash, "falso").Encode(isHello: false));
                     break;
                 case Ed2kOp.RequestFileName:
@@ -102,6 +105,7 @@ sealed class FakeUploader : IAsyncDisposable
                     await Send(Ed2kOp.EdonkeyProt, Ed2kOp.ReqFileNameAnswer, [.. fileHash, (byte)name.Length, 0, .. name]);
                     break;
                 case Ed2kOp.SetReqFileId:
+                    Interlocked.Increment(ref SetReqFileIdCount);
                     if (Available is null) await Send(Ed2kOp.EdonkeyProt, Ed2kOp.FileStatus, [.. fileHash, 0, 0]);
                     else
                     {

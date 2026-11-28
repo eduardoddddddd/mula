@@ -20,6 +20,8 @@ public sealed class UploadClient(byte[] userHash)
     public ushort Port { get; internal set; }
     public bool LowId { get; internal set; }
     public bool SupportsCrypt { get; internal set; }
+    /// <summary>Cliente de la familia eMule (aMule incluido): rango de cola con OP_QUEUERANKING; si no, OP_QUEUERANK.</summary>
+    public bool IsMule { get; internal set; }
     public int SourceExchangeVersion { get; internal set; }
     /// <summary>Acepta bloques comprimidos con zlib (DataCompVer = 1).</summary>
     public bool AcceptsCompression { get; internal set; }
@@ -57,6 +59,8 @@ public sealed class Ed2kUploadServer : IAsyncDisposable
     private readonly ConcurrentDictionary<string, UploadClient> clients = new();
     private readonly ConcurrentQueue<(DateTime At, int Bytes)> recent = new();
     private readonly CancellationTokenSource life = new();
+    /// <summary>Todas las transiciones de estado y de cola (State, Queued, File, contadores de Stats.Queued) van bajo este cerrojo.</summary>
+    private readonly Lock gate = new();
     private Task? acceptLoop, scheduler;
 
     public Ed2kUploadServer(SharedLibrary library, byte[] userHash, CreditStore credits, int port = 0, IPAddress? bind = null)
@@ -207,9 +211,11 @@ public sealed class Ed2kUploadServer : IAsyncDisposable
                         {
                             var peer = Ed2kHello.Parse(p.Payload, isHello: false);
                             client = Track(peer, conn);
+                            bool started = false;
                             if (grant is not null && client == grant)
+                                lock (gate) if (client.State == UploadState.Connecting) { StartSlot(client); started = true; }
+                            if (started)
                             {
-                                StartSlot(client);
                                 await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.AcceptUploadReq, [], token);
                                 Log?.Invoke($"Subida: hueco para {client.Peer} ({client.File?.Link.Name}), le llamamos nosotros");
                             }
@@ -217,7 +223,7 @@ public sealed class Ed2kUploadServer : IAsyncDisposable
                         }
                         case Ed2kOp.RequestFileName when p.Payload.Length >= 16:
                         {
-                            var file = library.Get(p.Payload.AsSpan(0, 16));
+                            var file = GetServable(p.Payload.AsSpan(0, 16));
                             if (file is null) { await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.FileReqAnsNoFile, p.Payload[..16], token); break; }
                             Interlocked.Increment(ref library.Stats(file.Link).Requests);
                             var name = System.Text.Encoding.UTF8.GetBytes(file.Link.Name);
@@ -231,15 +237,16 @@ public sealed class Ed2kUploadServer : IAsyncDisposable
                         }
                         case Ed2kOp.SetReqFileId when p.Payload.Length >= 16:
                         {
-                            var file = library.Get(p.Payload.AsSpan(0, 16));
+                            var file = GetServable(p.Payload.AsSpan(0, 16));
                             if (file is null) { await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.FileReqAnsNoFile, p.Payload[..16], token); break; }
-                            if (client is not null && client.State != UploadState.Uploading) client.File = file;
+                            // En cola o en hueco, el archivo solo cambia con STARTUPLOADREQ (que ajusta los contadores).
+                            if (client is not null) lock (gate) if (client.State == UploadState.Waiting && !client.Queued) client.File = file;
                             await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.FileStatus, FileStatus(file), token);
                             break;
                         }
                         case Ed2kOp.HashSetRequest when p.Payload.Length >= 16:
                         {
-                            var file = library.Get(p.Payload.AsSpan(0, 16));
+                            var file = GetServable(p.Payload.AsSpan(0, 16));
                             if (file?.PartHashes is not { } hashes) { await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.FileReqAnsNoFile, p.Payload[..16], token); break; }
                             IReadOnlyList<byte[]> wire = file.Link.Size < Ed2kHash.PartSize ? [] : hashes;
                             await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.HashSetAnswer, KadWire.Build(w =>
@@ -253,7 +260,7 @@ public sealed class Ed2kUploadServer : IAsyncDisposable
                         case Ed2kOp.StartUploadReq:
                         {
                             if (client is null) break;
-                            var file = p.Payload.Length >= 16 ? library.Get(p.Payload.AsSpan(0, 16)) : client.File;
+                            var file = p.Payload.Length >= 16 ? GetServable(p.Payload.AsSpan(0, 16)) : client.File;
                             if (file is null)
                             {
                                 if (p.Payload.Length >= 16) await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.FileReqAnsNoFile, p.Payload[..16], token);
@@ -312,13 +319,16 @@ public sealed class Ed2kUploadServer : IAsyncDisposable
         }
         finally
         {
-            if (client is not null && client.Connection == conn)
+            lock (gate)
             {
-                client.Connection = null;
-                // Si se corta en pleno hueco, el hueco se libera (aMule hace lo mismo); en cola sigue esperando.
-                if (client.State == UploadState.Uploading) Leave(client, "se cortó");
+                if (client is not null && client.Connection == conn)
+                {
+                    client.Connection = null;
+                    // Si se corta en pleno hueco, el hueco se libera (aMule hace lo mismo); en cola sigue esperando.
+                    if (client.State == UploadState.Uploading) LeaveLocked(client, "se cortó");
+                }
+                if (grant is not null && grant.State == UploadState.Connecting) grant.State = UploadState.Waiting;
             }
-            if (grant is not null && grant.State == UploadState.Connecting) grant.State = UploadState.Waiting;
         }
 
         UploadClient Track(Ed2kHello peer, Ed2kConnection c)
@@ -329,6 +339,7 @@ public sealed class Ed2kUploadServer : IAsyncDisposable
             known.Port = peer.Port;
             known.LowId = peer.ClientId != 0 && peer.ClientId < 16_777_216;
             known.SupportsCrypt = peer.SupportsCrypt;
+            known.IsMule = peer.IsMule;
             known.SourceExchangeVersion = peer.SourceExchangeVersion;
             known.AcceptsCompression = peer.DataCompVersion == 1;
             known.Peer = $"{peer.Nick ?? "?"} ({peer.Software}{(peer.Mod is { } m ? $" [{m}]" : "")}, {c.Remote.Address})";
@@ -357,6 +368,16 @@ public sealed class Ed2kUploadServer : IAsyncDisposable
         return output.Length < block.Length * 0.9 ? output.ToArray() : null;
     }
 
+    /// <summary>Una descarga a medias sin ninguna parte verificada no se ofrece: no hay nada que darle a nadie.</summary>
+    public static bool Servable(IShareable file) => file.IsComplete || Enumerable.Range(0, file.PartCount).Any(file.HasPart);
+
+    private IShareable? GetServable(ReadOnlySpan<byte> hash) => library.Get(hash) is { } f && Servable(f) ? f : null;
+
+    /// <summary>Como aMule (UploadDiskIOThread.cpp): el formato de 64 bits depende de los offsets, no del tamaño del archivo.</summary>
+    public static bool IsLargeRange(long start, long end) => start > uint.MaxValue || end > uint.MaxValue;
+
+    private void AddQueued(IShareable file, int delta) => Interlocked.Add(ref library.Stats(file.Link).Queued, delta);
+
     private static byte[] FileStatus(IShareable file)
     {
         // Completo: 0 partes («las tiene todas»). A medias: una marca por parte.
@@ -371,40 +392,47 @@ public sealed class Ed2kUploadServer : IAsyncDisposable
 
     private async Task RequestSlotAsync(UploadClient client, IShareable file, Ed2kConnection conn, CancellationToken token)
     {
-        if (client.State == UploadState.Uploading)
+        bool accept;
+        int rank = 0;
+        lock (gate)
         {
-            await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.AcceptUploadReq, [], token);
-            return;
+            if (client.State == UploadState.Uploading) accept = true;
+            else
+            {
+                if (!client.Queued)
+                {
+                    if (clients.Values.Count(c => c.Queued) >= MaxQueue) return; // cola llena: aMule tampoco contesta
+                    client.Queued = true;
+                    client.WaitingSince = DateTime.UtcNow;
+                    AddQueued(file, +1);
+                }
+                else if (client.File is { } old && old.Link.HashHex != file.Link.HashHex)
+                {
+                    AddQueued(old, -1);
+                    AddQueued(file, +1);
+                }
+                client.File = file;
+                // Hueco libre y nadie mejor esperando y localizable: entra ya.
+                var now = DateTime.UtcNow;
+                bool free = clients.Values.Count(c => c.State != UploadState.Waiting) < Slots;
+                bool best = !clients.Values.Any(c => c != client && c.Queued && c.State == UploadState.Waiting && (c.Connection is not null || c.Reachable) && Score(c, now) > Score(client, now));
+                accept = free && best && client.State == UploadState.Waiting;
+                if (accept) StartSlot(client);
+                else rank = 1 + clients.Values.Count(c => c != client && c.Queued && c.State == UploadState.Waiting && Score(c, now) > Score(client, now));
+            }
         }
-        if (!client.Queued)
+        if (accept)
         {
-            if (clients.Values.Count(c => c.Queued) >= MaxQueue) return; // cola llena: aMule tampoco contesta
-            client.Queued = true;
-            client.WaitingSince = DateTime.UtcNow;
-            Interlocked.Increment(ref library.Stats(file.Link).Queued);
-        }
-        if (client.File is { } old && old != file && old.Link.HashHex != file.Link.HashHex)
-        {
-            Interlocked.Decrement(ref library.Stats(old.Link).Queued);
-            Interlocked.Increment(ref library.Stats(file.Link).Queued);
-        }
-        client.File = file;
-        // Hueco libre y nadie mejor esperando y localizable: entra ya.
-        var now = DateTime.UtcNow;
-        bool free = clients.Values.Count(c => c.State != UploadState.Waiting) < Slots;
-        bool best = !clients.Values.Any(c => c != client && c.Queued && c.State == UploadState.Waiting && (c.Connection is not null || c.Reachable) && Score(c, now) > Score(client, now));
-        if (free && best)
-        {
-            StartSlot(client);
             await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.AcceptUploadReq, [], token);
             Log?.Invoke($"Subida: hueco para {client.Peer} ({file.Link.Name})");
             return;
         }
-        int rank = 1 + clients.Values.Count(c => c != client && c.Queued && c.State == UploadState.Waiting && Score(c, now) > Score(client, now));
-        await conn.SendAsync(Ed2kOp.EmuleProt, Ed2kOp.QueueRanking, [(byte)rank, (byte)(rank >> 8), .. new byte[10]], token);
+        if (client.IsMule) await conn.SendAsync(Ed2kOp.EmuleProt, Ed2kOp.QueueRanking, [(byte)rank, (byte)(rank >> 8), .. new byte[10]], token);
+        else await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.QueueRank, BitConverter.GetBytes((uint)rank), token);
     }
 
-    private void StartSlot(UploadClient client)
+    /// <summary>Con <see cref="gate"/> tomado.</summary>
+    private static void StartSlot(UploadClient client)
     {
         client.State = UploadState.Uploading;
         client.SlotStart = DateTime.UtcNow;
@@ -412,22 +440,22 @@ public sealed class Ed2kUploadServer : IAsyncDisposable
         client.FailedGrants = 0;
     }
 
-    /// <summary>Sale del hueco y de la cola (CANCELTRANSFER, corte o fin del archivo).</summary>
+    /// <summary>Sale del hueco y de la cola (CANCELTRANSFER, corte o fin del archivo). Repetirlo no hace nada.</summary>
     private void Leave(UploadClient client, string why)
+    {
+        lock (gate) LeaveLocked(client, why);
+    }
+
+    private void LeaveLocked(UploadClient client, string why)
     {
         if (client.State == UploadState.Uploading)
             Log?.Invoke($"Subida: {client.Peer} {why} · {client.SessionBytes / 1048576.0:0.0} MB en este hueco");
-        if (client.Queued && client.File is { } f) Interlocked.Decrement(ref library.Stats(f.Link).Queued);
-        client.Queued = false;
+        if (client.Queued)
+        {
+            client.Queued = false;
+            if (client.File is { } f) AddQueued(f, -1);
+        }
         client.State = UploadState.Waiting;
-    }
-
-    /// <summary>De vuelta a la cola tras agotar su hueco (OUTOFPARTREQS).</summary>
-    private void Requeue(UploadClient client)
-    {
-        Log?.Invoke($"Subida: {client.Peer} agotó su hueco ({client.SessionBytes / 1048576.0:0.0} MB), vuelve a la cola");
-        client.State = UploadState.Waiting;
-        client.WaitingSince = DateTime.UtcNow;
     }
 
     private async Task<bool> ServePartsAsync(Ed2kConnection conn, UploadClient? client, byte[] payload, bool wide, HashSet<(long, long)> sent, CancellationToken token)
@@ -444,7 +472,7 @@ public sealed class Ed2kUploadServer : IAsyncDisposable
 
             var block = new byte[end - start];
             await file.ReadAsync(start, block, token);
-            bool large = file.Link.Size > uint.MaxValue;
+            bool large = IsLargeRange(start, end);
             if (Compress && client.AcceptsCompression && !AlreadyCompressed(file.Link.Name) && Deflate(block) is { } packed)
             {
                 // OP_COMPRESSEDPART: inicio del bloque, tamaño comprimido total y el flujo zlib en trozos de 10 KiB.
@@ -468,6 +496,7 @@ public sealed class Ed2kUploadServer : IAsyncDisposable
             {
                 long stop = Math.Min(at + 10240, end);
                 int n = (int)(stop - at);
+                large = IsLargeRange(at, stop); // cada trozo por su cuenta, como CreateStandardPackets
                 await Limiter.TakeAsync(n + 24, token);
                 await conn.SendAsync(large ? Ed2kOp.EmuleProt : Ed2kOp.EdonkeyProt, large ? Ed2kOp.SendingPartI64 : Ed2kOp.SendingPart, KadWire.Build(w =>
                 {
@@ -490,11 +519,22 @@ public sealed class Ed2kUploadServer : IAsyncDisposable
             credits.AddUploaded(client.UserHash, n);
         }
 
-        bool othersWaiting = clients.Values.Any(c => c != client && c.Queued && c.State == UploadState.Waiting);
-        if (othersWaiting && (client.SessionBytes >= SessionLimit || DateTime.UtcNow - client.SlotStart >= SlotTime))
+        bool requeue = false;
+        lock (gate)
         {
+            bool othersWaiting = clients.Values.Any(c => c != client && c.Queued && c.State == UploadState.Waiting);
+            if (client.State == UploadState.Uploading && othersWaiting && (client.SessionBytes >= SessionLimit || DateTime.UtcNow - client.SlotStart >= SlotTime))
+            {
+                // De vuelta a la cola tras agotar su hueco (OUTOFPARTREQS).
+                client.State = UploadState.Waiting;
+                client.WaitingSince = DateTime.UtcNow;
+                requeue = true;
+            }
+        }
+        if (requeue)
+        {
+            Log?.Invoke($"Subida: {client.Peer} agotó su hueco ({client.SessionBytes / 1048576.0:0.0} MB), vuelve a la cola");
             await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.OutOfPartReqs, [], token);
-            Requeue(client);
         }
         return true;
     }
@@ -508,31 +548,41 @@ public sealed class Ed2kUploadServer : IAsyncDisposable
             {
                 await Task.Delay(TimeSpan.FromSeconds(1), life.Token);
                 var now = DateTime.UtcNow;
-                foreach (var c in clients.Values.Where(c => c.State == UploadState.Waiting && c.Connection is null && now - c.LastSeen > QueueKeep).ToList())
+                List<UploadClient> live = [], call = [];
+                lock (gate)
                 {
-                    if (c.Queued && c.File is { } f) Interlocked.Decrement(ref library.Stats(f.Link).Queued);
-                    clients.TryRemove(c.Key, out _);
+                    foreach (var c in clients.Values.Where(c => c.State == UploadState.Waiting && c.Connection is null && now - c.LastSeen > QueueKeep).ToList())
+                    {
+                        LeaveLocked(c, "no volvió");
+                        clients.TryRemove(c.Key, out _);
+                    }
+                    int busy = clients.Values.Count(c => c.State != UploadState.Waiting);
+                    if (busy >= Slots) continue;
+                    var next = clients.Values.Where(c => c.Queued && c.State == UploadState.Waiting && c.File is not null && (c.Connection is not null || c.Reachable))
+                        .OrderByDescending(c => Score(c, now)).Take(Slots - busy).ToList();
+                    foreach (var c in next)
+                    {
+                        // Se marca aquí, con el cerrojo: así no se pasa de Slots aunque lleguen peticiones a la vez.
+                        if (c.Connection is not null) { StartSlot(c); live.Add(c); }
+                        else { c.State = UploadState.Connecting; call.Add(c); }
+                    }
                 }
-                int busy = clients.Values.Count(c => c.State != UploadState.Waiting);
-                if (busy >= Slots) continue;
-                var next = clients.Values.Where(c => c.Queued && c.State == UploadState.Waiting && c.File is not null && (c.Connection is not null || c.Reachable))
-                    .OrderByDescending(c => Score(c, now)).Take(Slots - busy).ToList();
-                foreach (var c in next) Grant(c);
+                foreach (var c in live) GrantLive(c);
+                foreach (var c in call) GrantByCall(c);
             }
         }
         catch (OperationCanceledException) { }
     }
 
-    private void Grant(UploadClient client)
+    private void GrantLive(UploadClient client)
     {
-        if (client.Connection is { } live)
-        {
-            StartSlot(client);
-            _ = live.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.AcceptUploadReq, [], life.Token).ContinueWith(t => { if (t.IsFaulted) Leave(client, "se cortó"); }, TaskScheduler.Default);
-            Log?.Invoke($"Subida: hueco para {client.Peer} ({client.File?.Link.Name})");
-            return;
-        }
-        client.State = UploadState.Connecting;
+        if (client.Connection is not { } live) { Leave(client, "se cortó"); return; }
+        _ = live.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.AcceptUploadReq, [], life.Token).ContinueWith(t => { if (t.IsFaulted) Leave(client, "se cortó"); }, TaskScheduler.Default);
+        Log?.Invoke($"Subida: hueco para {client.Peer} ({client.File?.Link.Name})");
+    }
+
+    private void GrantByCall(UploadClient client)
+    {
         _ = Task.Run(async () =>
         {
             try
@@ -543,8 +593,11 @@ public sealed class Ed2kUploadServer : IAsyncDisposable
             catch (Exception e) when (e is IOException or SocketException or TimeoutException or InvalidDataException or EndOfStreamException or OperationCanceledException or ObjectDisposedException)
             {
                 // No contesta: tras dos intentos, fuera de la cola.
-                client.State = UploadState.Waiting;
-                if (++client.FailedGrants >= 2) Leave(client, "no se pudo localizar");
+                lock (gate)
+                {
+                    if (client.State == UploadState.Connecting) client.State = UploadState.Waiting;
+                    if (++client.FailedGrants >= 2) LeaveLocked(client, "no se pudo localizar");
+                }
             }
         });
     }

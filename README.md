@@ -89,7 +89,7 @@ Opciones: `--perfil <carpeta>` (o `MULA_PROFILE`). Con `--amule` (o `MULA_MOTOR=
 - `src/Ed2k`: el cliente eD2k/Kad propio, sin dependencias: MD4, Kademlia, búsquedas, ofuscación, descargas con varias fuentes, compartidos (`Share`) y subida (`Upload`).
 - `src/Mula`: terminal ANSI propia, vistas y órdenes; `OwnEngine.cs` es el motor (`mula servicio`) con su servidor EC.
 - `src/Amule`: cliente EC (el mismo protocolo sirve para el motor propio y para amuled).
-- `tests/Ed2k.Tests`: pruebas sin red (138) (`dotnet run --project tests/Ed2k.Tests`); `mula kad …` son órdenes de laboratorio contra la red real.
+- `tests/Ed2k.Tests`: pruebas sin red (161) (`dotnet run --project tests/Ed2k.Tests`); `mula kad …` son órdenes de laboratorio contra la red real.
 - Compilación Debug: `MULA_KEYS="ubuntu iso{enter}{wait5}"` reproduce teclas para probar la interfaz.
 
 Licencia GPL-2.0-or-later.

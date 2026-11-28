@@ -97,7 +97,8 @@ Referencia: código de aMule 3.0.1 (`github.com/amule-org/amule`, etiqueta `3.0.
   - Prueba real con aMule: el aMule 3.0.1 de la Ally bajó de mula un archivo de 30 MB, ofuscado y en un solo hueco, y lo dio por bueno (lo movió a completos). Para eso hubo que desactivar un momento su filtro de IP de la LAN; luego se restauró.
   - Prueba real con Kad: 6 nodos de Internet contestan a la prueba de cortafuegos con nuestra IP pública. Sin el puerto abierto en el router no conecta ninguno: LowID, como se espera.
   - Prueba real del intercambio de fuentes: pedir fuentes no hace que los aMule de Internet nos corten. Con la netinst de Debian (3 fuentes en Kad) ninguna nos pasó fuentes nuevas.
-  - Pruebas locales (138):
+  - Arreglos posteriores (28-11-2026): caché de compartidos al cortar un escaneo, 64 bits por offset, LowID con ID 1, archivos de una parte, nombres repetidos en temporales, concurrencia de la cola y del gestor, y búsquedas seguidas. 161 pruebas.
+  - Pruebas locales (138 al cerrar la fase):
     - Subida mula → mula ofuscada.
     - Cola de un hueco con rotación y llamada de vuelta.
     - Límite de subida, partes a medias, caché y known.met.
@@ -117,7 +118,12 @@ Estimación (sesiones largas de agente): fases 1-3, 3-4; fase 4, 2-3; fases 5-6,
 
 - Intercambio de fuentes: solo SX1 (OP_REQUESTSOURCES, 16 bytes), anunciado como versión 4 en misc1. No se anuncia SX2: aMule 3.0.1 manda OP_REQUESTSOURCES2 suelto a quien dice soportarlo, pero al recibirlo comprueba que la carga mida 16 bytes, y mide 19, así que corta la conexión (`ClientTCPSocket.cpp`). Entre dos aMule no se nota porque van dentro de OP_MULTIPACKET, y eso no lo implementamos.
 - Tras OUTOFPARTREQS no se manda CANCELTRANSFER: el que sube nos ha devuelto a su cola, y despedirse nos haría perder el puesto.
-- Saludo: se anuncia nuestro puerto TCP con ID 0. aMule nos trata entonces como HighID con la IP del socket, y cuando nos toca nos llama para darnos hueco. Si el puerto no es accesible, no pasa nada: volvemos a preguntar por TCP cada 10 min.
+- Saludo: con el puerto TCP accesible (prueba de cortafuegos superada) se anuncia el puerto con ID 0. aMule nos trata entonces como HighID con la IP del socket, y cuando nos toca nos llama para darnos hueco. Sin puerto accesible se manda puerto 0 e ID 1: aMule nos trata como LowID y nos guarda el sitio hasta que volvamos a preguntar (`m_bAddNextConnect` en `UploadQueue.cpp`). Con ID 0 nos tomaría por HighID, intentaría llamarnos, fallaría y nos sacaría de su cola. El puerto se consulta en cada sesión.
+- Formato de 64 bits: como aMule (`DownloadClient.cpp`, `UploadDiskIOThread.cpp`), OP_REQUESTPARTS_I64, OP_SENDINGPART_I64 y OP_COMPRESSEDPART_I64 se usan solo cuando algún offset del bloque o trozo pasa de 32 bits, no por el tamaño del archivo. A quien no anuncia archivos grandes no se le piden partes más allá de 4 GiB.
+- Archivos de una parte de datos (hasta PARTSIZE exacto): no se manda OP_SETREQFILEID; si contesta con el nombre, lo tiene entero (`DownloadClient.cpp`).
+- Temporales: `nombre.part`, o `nombre.HASH8.part` si ese nombre ya lo usa otro enlace con distinto hash.
+- No se ofrece una descarga a medias sin ninguna parte verificada: se contesta «no tengo el archivo».
+- Cola de subida: las transiciones de estado y los contadores de cola van bajo un cerrojo, y salir de la cola es idempotente. A los clientes que no son de la familia eMule se les manda el puesto con OP_QUEUERANK (uint32).
 - No se publican fuentes en Kad sin una prueba de cortafuegos superada en la última hora y cuarto: con LowID y sin «buddy», aMule tampoco publica (nadie podría conectarnos).
 - aMule descarta siempre las fuentes en 127.0.0.0/8 (`IsGoodIP`). Para probar en una sola máquina hay que usar su IP de la LAN y desactivar `FilterLanIPs`.
 

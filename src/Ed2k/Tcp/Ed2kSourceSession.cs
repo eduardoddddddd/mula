@@ -54,7 +54,6 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
     public async Task<SourceResult> RunAsync(TimeSpan queueWait, CancellationToken token = default)
     {
         var link = file.Link;
-        bool large = link.Size > uint.MaxValue;
         if (source.RequiresObfuscation && !source.CanObfuscate) return new(SourceOutcome.Failed, "exige ofuscación y no tenemos su hash de usuario");
 
         await using var conn = await Ed2kConnection.ConnectAsync(source.EndPoint, source.CanObfuscate ? source.UserHash : null, ConnectTimeout, token);
@@ -67,9 +66,11 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
         Log?.Invoke($"{source.Key}: {who}{(conn.Obfuscated ? ", ofuscado" : "")}");
         SourceResult Result(SourceOutcome o, string detail, uint? rank = null, long bytes = 0, int ok = 0, int bad = 0) => new(o, detail, who, rank, bytes, ok, bad, conn.Obfuscated);
 
-        // Nombre y estado de partes.
+        // Nombre y estado de partes. Con una sola parte de datos aMule no manda SETREQFILEID (DownloadClient.cpp): si
+        // contesta con el nombre, comparte el archivo y lo tiene entero.
+        bool onePart = DataParts(link.Size) <= 1;
         await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.RequestFileName, link.Hash, token);
-        await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.SetReqFileId, link.Hash, token);
+        if (!onePart) await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.SetReqFileId, link.Hash, token);
         bool gotName = false;
         bool[]? available = null;
         while (!gotName || available is null)
@@ -77,7 +78,11 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
             var p = (await WaitForAsync(conn, p => !p.IsEmule && p.Opcode is Ed2kOp.ReqFileNameAnswer or Ed2kOp.FileStatus or Ed2kOp.FileReqAnsNoFile, ReplyTimeout, token))!;
             if (p.Opcode == Ed2kOp.FileReqAnsNoFile) return Result(SourceOutcome.NoFile, "no tiene el archivo");
             if (!p.Payload.AsSpan(0, 16).SequenceEqual(link.Hash)) continue;
-            if (p.Opcode == Ed2kOp.ReqFileNameAnswer) gotName = true;
+            if (p.Opcode == Ed2kOp.ReqFileNameAnswer)
+            {
+                gotName = true;
+                if (onePart) available = Enumerable.Repeat(true, file.PartCount).ToArray();
+            }
             else available = ParseStatus(p.Payload, file.PartCount);
         }
         OnStatus?.Invoke(available);
@@ -117,7 +122,7 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
             Log?.Invoke($"{source.Key}: en cola, puesto {rank}");
         }
         Log?.Invoke($"{source.Key}: subida aceptada");
-        return await TransferAsync(conn, available, who, rank, large, token);
+        return await TransferAsync(conn, available, who, rank, peer.SupportsLargeFiles, token);
     }
 
     /// <summary>
@@ -131,14 +136,30 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
         string who = Who(peer);
         if (file.NeedsHashSet) return new(SourceOutcome.Failed, "nos dio hueco, pero aún no tenemos el hashset", who);
         Log?.Invoke($"{source.Key}: {who} nos llama y nos da hueco{(conn.Obfuscated ? " (ofuscado)" : "")}");
-        return await TransferAsync(conn, available, who, null, file.Link.Size > uint.MaxValue, token);
+        return await TransferAsync(conn, available, who, null, peer.SupportsLargeFiles, token);
+    }
+
+    /// <summary>Partes con datos (GetPartCount de aMule): un archivo de exactamente PARTSIZE tiene una, no dos.</summary>
+    public static int DataParts(long size) => (int)((size + Ed2kHash.PartSize - 1) / Ed2kHash.PartSize);
+
+    /// <summary>
+    /// A quien no anuncia archivos grandes no se le piden offsets de más de 4 GiB (aMule le mandaría CANCELTRANSFER):
+    /// esas partes se dan por no disponibles en esta fuente.
+    /// </summary>
+    public static bool[] Within32Bits(bool[] available, long size)
+    {
+        var result = (bool[])available.Clone();
+        for (int i = 0; i < result.Length; i++)
+            if (Math.Min(size, (i + 1) * Ed2kHash.PartSize) > uint.MaxValue) result[i] = false;
+        return result;
     }
 
     private static string Who(Ed2kHello peer) => $"{peer.Software}{(peer.Mod is { } m ? $" [{m}]" : "")}";
 
-    private async Task<SourceResult> TransferAsync(Ed2kConnection conn, bool[] available, string who, uint? rank, bool large, CancellationToken token)
+    private async Task<SourceResult> TransferAsync(Ed2kConnection conn, bool[] available, string who, uint? rank, bool peerLargeFiles, CancellationToken token)
     {
         var link = file.Link;
+        if (!peerLargeFiles && link.Size > uint.MaxValue) available = Within32Bits(available, link.Size);
         SourceResult Result(SourceOutcome o, string detail, uint? r = null, long bytes = 0, int ok = 0, int bad = 0) => new(o, detail, who, r, bytes, ok, bad, conn.Obfuscated);
 
         // Bloques.
@@ -156,7 +177,7 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
                 if (inFlight.Count == 0 && file.ReserveDuplicate(available, []) is { } dup) { inFlight.Add(new Pending(dup)); added = true; }
                 if (inFlight.Count == 0)
                     return Result(file.IsComplete ? SourceOutcome.FileComplete : SourceOutcome.NothingNeeded, "no quedan bloques que pedirle", rank, bytes, ok, bad);
-                if (added) await RequestAsync(conn, link.Hash, inFlight, large, token);
+                if (added) await RequestAsync(conn, link.Hash, inFlight, token);
 
                 var p = (await WaitForAsync(conn, p => p.IsEmule ? p.Opcode is Ed2kOp.SendingPartI64 or Ed2kOp.CompressedPart or Ed2kOp.CompressedPartI64
                                                                  : p.Opcode is Ed2kOp.SendingPart or Ed2kOp.OutOfPartReqs or Ed2kOp.CancelTransfer, ReplyTimeout, token))!;
@@ -244,17 +265,26 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
         return Enumerable.Range(0, count).Select(i => (bits[i / 8] & (1 << (i % 8))) != 0).ToArray();
     }
 
-    private static async Task RequestAsync(Ed2kConnection conn, byte[] hash, List<Pending> blocks, bool large, CancellationToken token)
+    /// <summary>
+    /// REQUESTPARTS: siempre tres pares inicio/fin (fin exclusivo), con los huecos a cero. Como aMule (DownloadClient.cpp), se usa
+    /// OP_REQUESTPARTS_I64 solo si algún offset pasa de 32 bits, no por el tamaño del archivo.
+    /// </summary>
+    public static (byte Protocol, byte Opcode, byte[] Payload) BuildRequest(byte[] hash, IReadOnlyList<BlockRange> blocks)
     {
-        // Siempre tres pares inicio/fin (fin exclusivo); los huecos van a cero.
+        bool large = blocks.Any(b => b.Start > uint.MaxValue || b.End > uint.MaxValue);
         var payload = Kad.KadWire.Build(w =>
         {
             w.Write(hash);
-            for (int i = 0; i < 3; i++) { long v = i < blocks.Count ? blocks[i].Range.Start : 0; if (large) w.Write((ulong)v); else w.Write((uint)v); }
-            for (int i = 0; i < 3; i++) { long v = i < blocks.Count ? blocks[i].Range.End : 0; if (large) w.Write((ulong)v); else w.Write((uint)v); }
+            for (int i = 0; i < 3; i++) { long v = i < blocks.Count ? blocks[i].Start : 0; if (large) w.Write((ulong)v); else w.Write((uint)v); }
+            for (int i = 0; i < 3; i++) { long v = i < blocks.Count ? blocks[i].End : 0; if (large) w.Write((ulong)v); else w.Write((uint)v); }
         });
-        if (large) await conn.SendAsync(Ed2kOp.EmuleProt, Ed2kOp.RequestPartsI64, payload, token);
-        else await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.RequestParts, payload, token);
+        return large ? (Ed2kOp.EmuleProt, Ed2kOp.RequestPartsI64, payload) : (Ed2kOp.EdonkeyProt, Ed2kOp.RequestParts, payload);
+    }
+
+    private static async Task RequestAsync(Ed2kConnection conn, byte[] hash, List<Pending> blocks, CancellationToken token)
+    {
+        var (protocol, opcode, payload) = BuildRequest(hash, blocks.Select(b => b.Range).ToList());
+        await conn.SendAsync(protocol, opcode, payload, token);
     }
 
     /// <summary>Lee paquetes hasta que llega uno que cumple la condición; los demás (EMULEINFO, comentarios…) se ignoran.</summary>

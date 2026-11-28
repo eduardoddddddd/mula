@@ -36,8 +36,10 @@ public sealed record Ed2kHello(byte[] UserHash, uint ClientId, ushort Port, IRea
     /// Nuestro saludo. Anunciamos solo lo que implementamos: compresión de datos, intercambio de fuentes v4 (SX1; no SX2, que
     /// aMule 3.0.1 rechaza fuera de un multipaquete), archivos grandes y ofuscación; sin AICH ni UDP. ID 0: el otro usará la IP
     /// desde la que conectamos.
+    /// Sin puerto accesible (<paramref name="tcpPort"/> = 0) se manda ID 1: aMule nos trata como LowID y nos guarda el sitio
+    /// hasta que volvamos a preguntar. Con ID 0 nos tomaría por HighID, intentaría llamarnos, fallaría y nos sacaría de su cola.
     /// </summary>
-    public static Ed2kHello Mine(byte[] userHash, string nick, ushort tcpPort = 0) => new(userHash, 0, tcpPort,
+    public static Ed2kHello Mine(byte[] userHash, string nick, ushort tcpPort = 0) => new(userHash, tcpPort == 0 ? 1u : 0u, tcpPort,
     [
         Ed2kTag.String(Ed2kClientTag.Name, nick),
         Ed2kTag.Integer(Ed2kClientTag.Version, Ed2kClientTag.EdonkeyVersion),

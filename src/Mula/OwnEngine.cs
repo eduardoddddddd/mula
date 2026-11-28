@@ -381,7 +381,9 @@ sealed class OwnEngine : IAsyncDisposable
                 for (int i = 0; i < 120 && kad is null; i++) await Task.Delay(500, cts.Token);
                 var manager = new Ed2kDownload(file, userHash, kad)
                 {
-                    MyTcpPort = TcpPort,
+                    // Solo anunciamos el puerto si la prueba de cortafuegos dice que es accesible: si no, aMule nos llamaría,
+                    // fallaría y nos sacaría de su cola. Se consulta en cada sesión.
+                    AdvertisedTcpPort = () => TcpOpen ? TcpPort : (ushort)0,
                     Limiter = downLimiter,
                     OnPeerData = (peer, n) => credits.AddDownloaded(peer, n),
                     Log = m => { if (m.Contains("CORRUPTA") || m.StartsWith("Kad:") || m.StartsWith("Intercambio")) Log($"{item.Link.Name}: {m}"); },
@@ -532,7 +534,7 @@ sealed class OwnEngine : IAsyncDisposable
             case 0x26: // empezar búsqueda (siempre en Kad)
             {
                 string query = request.Tags.FirstOrDefault()?.Find(0x702)?.String ?? "";
-                StartSearch(query);
+                await StartSearchAsync(query);
                 return Ok();
             }
             case 0x27: searchCts?.Cancel(); return Ok();
@@ -618,14 +620,34 @@ sealed class OwnEngine : IAsyncDisposable
         };
     }
 
-    private void StartSearch(string query)
+    private readonly SemaphoreSlim searchGate = new(1, 1);
+    private Task? searchTask;
+
+    /// <summary>
+    /// Una búsqueda cada vez: se cancela la anterior y se espera a que termine (sale de KadNode.searches) antes de lanzar la
+    /// nueva. Si no, /rebuscar con la misma palabra fallaría con «ya hay una búsqueda en marcha para ese objetivo».
+    /// </summary>
+    private async Task StartSearchAsync(string query)
     {
         if (kad is null) throw new InvalidOperationException("Kad aún está arrancando; prueba en unos segundos.");
-        searchCts?.Cancel();
-        results.Clear();
-        var cts = searchCts = CancellationTokenSource.CreateLinkedTokenSource(life.Token);
-        var node = kad;
-        _ = Task.Run(async () =>
+        await searchGate.WaitAsync(life.Token);
+        try
+        {
+            searchCts?.Cancel();
+            if (searchTask is { } previous)
+            {
+                try { await previous.WaitAsync(TimeSpan.FromSeconds(10), life.Token); }
+                catch (TimeoutException) { Log("Búsqueda: la anterior no terminó en 10 s; se lanza la nueva igualmente."); }
+            }
+            results.Clear();
+            var cts = searchCts = CancellationTokenSource.CreateLinkedTokenSource(life.Token);
+            var node = kad;
+            searchTask = RunSearchAsync(node, query, cts);
+        }
+        finally { searchGate.Release(); }
+    }
+
+    private Task RunSearchAsync(KadNode node, string query, CancellationTokenSource cts) => Task.Run(async () =>
         {
             try
             {
@@ -635,7 +657,6 @@ sealed class OwnEngine : IAsyncDisposable
             catch (OperationCanceledException) { }
             catch (Exception e) { Log($"Búsqueda «{query}»: {e.Message}"); }
         });
-    }
 
     public async ValueTask DisposeAsync()
     {
