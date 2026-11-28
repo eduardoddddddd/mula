@@ -237,6 +237,149 @@ public sealed class KadNode : IDisposable
         finally { searches.TryRemove(target, out _); }
     }
 
+    // ---------- fase 6: cortafuegos y publicación ----------
+
+    private readonly ConcurrentDictionary<IPAddress, DateTime> firewallTests = new();
+
+    /// <summary>Nuestra IP pública según los nodos que nos han hecho la prueba de cortafuegos.</summary>
+    public IPAddress? PublicIp { get; private set; }
+
+    /// <summary>
+    /// Lado del que prueba: (TCP del otro, su hash de usuario si lo dio, opciones de conexión) → conectar, saludar y mandar
+    /// OP_KAD_FWTCPCHECK_ACK. Sin él no contestamos a las peticiones de prueba.
+    /// </summary>
+    public Func<IPEndPoint, byte[]?, byte, Task<bool>>? TcpFirewallTester { get; set; }
+
+    /// <summary>
+    /// Pide a unos cuantos nodos (Kad v7+) que prueben nuestro puerto TCP (KADEMLIA_FIREWALLED2_REQ). Contestan con nuestra IP
+    /// pública; la confirmación de que el puerto está abierto llega aparte, por TCP (OP_KAD_FWTCPCHECK_ACK).
+    /// </summary>
+    public async Task<IReadOnlyList<IPAddress>> RequestFirewallCheckAsync(byte[] userHash, ushort tcpPort, byte connectOptions, int nodes = 4, CancellationToken token = default)
+    {
+        var payload = KadWire.Build(w =>
+        {
+            w.Write(tcpPort);
+            w.WriteKadId(KadIo.FromHash(userHash));
+            w.Write(connectOptions);
+        });
+        var seen = new ConcurrentBag<IPAddress>();
+        var candidates = Table.All().Where(c => c.Version >= 7).OrderBy(_ => Random.Shared.Next()).Take(nodes * 3).ToList();
+        foreach (var batch in candidates.Chunk(nodes))
+        {
+            await Task.WhenAll(batch.Select(async c =>
+            {
+                var res = await RequestAsync(c.UdpEndPoint, KadOp.Firewalled2Req, payload, KadOp.FirewalledRes, token: token);
+                if (res is { Payload.Length: 4 }) seen.Add(KadWire.Parse(res.Payload, r => r.ReadKadIp()));
+            }));
+            if (seen.Count >= nodes) break;
+        }
+        var ips = seen.ToList();
+        if (ips.Count > 0) PublicIp = ips.GroupBy(i => i).OrderByDescending(g => g.Count()).First().Key;
+        return ips;
+    }
+
+    private async Task<IReadOnlyList<KadContact>> HoldersAsync(UInt128 target, CancellationToken token)
+    {
+        var lookup = await LookupAsync(target, token: token);
+        return lookup.Closest.Where(c => RoutingTable.SharedPrefix(c.Id, target) >= ToleranceBits || AllowPrivate).Take(10).ToList();
+    }
+
+    /// <summary>
+    /// Nos publica como fuente de un archivo (KADEMLIA2_PUBLISH_SOURCE_REQ) en los nodos responsables de su hash, como
+    /// CSearch STOREFILE con TCP accesible: tipo 1 (4 si pasa de 4 GB), puerto TCP, puerto UDP, tamaño y opciones de cifrado.
+    /// Devuelve cuántos nodos lo aceptaron.
+    /// </summary>
+    public async Task<int> PublishSourceAsync(byte[] fileHash, long size, byte[] userHash, ushort tcpPort, byte connectOptions, CancellationToken token = default)
+    {
+        var target = KadIo.FromHash(fileHash);
+        var holders = await HoldersAsync(target, token);
+        List<KadTag> tags =
+        [
+            KadTag.Integer(KadTagId.SourceType, size > uint.MaxValue ? 4u : 1u),
+            KadTag.Integer(KadTagId.SourcePort, tcpPort),
+            KadTag.Integer(KadTagId.SourceUdpPort, (ulong)LocalPort),
+            KadTag.Integer(KadTagId.FileSize, (ulong)size),
+            KadTag.Integer(KadTagId.Encryption, connectOptions),
+        ];
+        var payload = KadWire.Build(w =>
+        {
+            w.WriteKadId(target);
+            w.WriteKadId(KadIo.FromHash(userHash));
+            KadTag.WriteList(w, tags);
+        });
+        var answers = await Task.WhenAll(holders.Select(c => RequestAsync(c.UdpEndPoint, KadOp.PublishSourceReq, payload, KadOp.PublishRes, target, token)));
+        return answers.Count(a => a is not null);
+    }
+
+    public sealed record PublishedFile(byte[] Hash, string Name, long Size, uint Sources, string? Type);
+
+    /// <summary>Publica archivos bajo una palabra (KADEMLIA2_PUBLISH_KEY_REQ, hasta 50 por paquete). Devuelve los nodos que contestaron.</summary>
+    public async Task<int> PublishKeywordAsync(string keyword, IReadOnlyList<PublishedFile> files, CancellationToken token = default)
+    {
+        if (files.Count == 0) return 0;
+        var target = KadKeyword.Hash(keyword);
+        var holders = await HoldersAsync(target, token);
+        var packets = files.Take(150).Chunk(50).Select(chunk => KadWire.Build(w =>
+        {
+            w.WriteKadId(target);
+            w.Write((ushort)chunk.Length);
+            foreach (var f in chunk)
+            {
+                w.WriteKadId(KadIo.FromHash(f.Hash));
+                var tags = new List<KadTag> { new(KadTagId.FileName, f.Name), KadTag.Integer(KadTagId.FileSize, (ulong)f.Size), KadTag.Integer(KadTagId.Sources, f.Sources) };
+                if (f.Type is { Length: > 0 } t) tags.Add(new KadTag(KadTagId.FileType, t));
+                KadTag.WriteList(w, tags);
+            }
+        })).ToList();
+        var answers = await Task.WhenAll(holders.Select(async c =>
+        {
+            foreach (var p in packets.SkipLast(1)) await socket.SendAsync(c.UdpEndPoint, KadOp.PublishKeyReq, p, token);
+            return await RequestAsync(c.UdpEndPoint, KadOp.PublishKeyReq, packets[^1], KadOp.PublishRes, target, token);
+        }));
+        return answers.Count(a => a is not null);
+    }
+
+    /// <summary>
+    /// Guardamos lo que otros publican (fuentes y palabras) solo si somos accesibles por UDP, como aMule; si no, no
+    /// contestamos para no dar un falso «guardado». La IP de una fuente es la del paquete.
+    /// </summary>
+    private async Task StorePublishAsync(IPEndPoint from, KadPacket packet)
+    {
+        if (UdpFirewalled) return;
+        var target = KadWire.Parse(packet.Payload, r => r.ReadKadId());
+        if (RoutingTable.SharedPrefix(Id, target) < ToleranceBits && !AllowPrivate) return;
+        var list = Index.GetOrAdd(target, _ => []);
+        KadWire.Parse(packet.Payload, r =>
+        {
+            r.ReadKadId();
+            if (packet.Opcode == KadOp.PublishSourceReq)
+            {
+                var source = r.ReadKadId();
+                var tags = KadTag.ReadList(r).Where(t => t.Name != KadTagId.SourceIp).ToList();
+                tags.Add(KadTag.Integer(KadTagId.SourceIp, KadIo.AddressToKadIp(from.Address)));
+                if (!tags.Any(t => t.Name == KadTagId.SourceUdpPort)) tags.Add(KadTag.Integer(KadTagId.SourceUdpPort, (ulong)from.Port));
+                Put(source, tags);
+            }
+            else
+            {
+                int count = r.ReadUInt16();
+                for (int i = 0; i < count; i++) Put(r.ReadKadId(), KadTag.ReadList(r));
+            }
+            return 0;
+        });
+        await socket.SendAsync(from, KadOp.PublishRes, KadWire.Build(w => { w.WriteKadId(target); w.Write((byte)1); }), life.Token);
+
+        void Put(UInt128 answer, IReadOnlyList<KadTag> tags)
+        {
+            lock (list)
+            {
+                list.RemoveAll(e => e.Answer == answer);
+                list.Add((answer, tags));
+                if (list.Count > 1000) list.RemoveAt(0);
+            }
+        }
+    }
+
     // ---------- lo que llega ----------
 
     private async Task DispatchAsync()
@@ -256,7 +399,7 @@ public sealed class KadNode : IDisposable
 
     private async Task HandleAsync(IPEndPoint from, KadPacket packet)
     {
-        UInt128 tag = packet.Opcode == KadOp.Res && packet.Payload.Length >= 16
+        UInt128 tag = packet.Opcode is KadOp.Res or KadOp.PublishRes && packet.Payload.Length >= 16
             ? KadWire.Parse(packet.Payload, r => r.ReadKadId()) : default;
         if (pending.TryGetValue((from, packet.Opcode, tag), out var waiter))
         {
@@ -279,13 +422,31 @@ public sealed class KadNode : IDisposable
                 var target = KadWire.Parse(packet.Payload, r => r.ReadKadId());
                 if (!Index.TryGetValue(target, out var entries) || entries.Count == 0) break;
                 // SendValidKeywordResult agrupa los resultados en paquetes; para el índice de pruebas basta con uno.
-                var res = new KadSearchResponse(Id, target, entries.Take(50).ToList());
+                List<(UInt128, IReadOnlyList<KadTag>)> snapshot;
+                lock (entries) snapshot = entries.Take(50).ToList();
+                var res = new KadSearchResponse(Id, target, snapshot);
                 await socket.SendAsync(from, KadOp.SearchRes, res.Encode(), life.Token);
                 break;
             }
             case KadOp.Ping:
                 await socket.SendAsync(from, KadOp.Pong, KadWire.Pong((ushort)from.Port), life.Token);
                 break;
+            case KadOp.PublishSourceReq or KadOp.PublishKeyReq:
+                await StorePublishAsync(from, packet);
+                break;
+            case KadOp.Firewalled2Req or KadOp.FirewalledReq:
+            {
+                // Otro nodo quiere saber si su TCP es accesible: le decimos su IP y probamos a conectar.
+                if (TcpFirewallTester is not { } tester) break;
+                var (port, user, options) = KadWire.Parse(packet.Payload, r => packet.Opcode == KadOp.Firewalled2Req
+                    ? (r.ReadUInt16(), (UInt128?)r.ReadKadId(), r.ReadByte()) : (r.ReadUInt16(), (UInt128?)null, (byte)0));
+                var ip = from.Address.MapToIPv4();
+                if (firewallTests.TryGetValue(ip, out var last) && DateTime.UtcNow - last < TimeSpan.FromMinutes(10)) break;
+                firewallTests[ip] = DateTime.UtcNow;
+                await socket.SendAsync(from, KadOp.FirewalledRes, KadWire.Build(w => w.WriteKadIp(ip)), life.Token);
+                _ = Task.Run(() => tester(new IPEndPoint(ip, port), user is { } u ? KadIo.ToHash(u) : null, options));
+                break;
+            }
             case KadOp.HelloReq:
             {
                 var hello = KadHello.Parse(packet.Payload);

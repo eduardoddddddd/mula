@@ -18,6 +18,13 @@ public sealed class SourceInfo(Ed2kSource source)
     public string? Peer { get; internal set; }
     public string? Detail { get; internal set; }
     public long Bytes { get; internal set; }
+    /// <summary>Hash de usuario que dio en el saludo (aunque Kad no nos lo diera).</summary>
+    public byte[]? PeerHash { get; internal set; }
+    /// <summary>Partes que tenía en su último FILESTATUS.</summary>
+    public bool[]? LastAvailable { get; internal set; }
+    public DateTime LastSourceAsk { get; internal set; } = DateTime.MinValue;
+    /// <summary>De dónde salió: «kad», «enlace», «intercambio»…</summary>
+    public string Origin { get; internal set; } = "";
 }
 
 public sealed record DownloadStatus(long Done, long Size, int PartsDone, int Parts, double Speed, long Corrupted,
@@ -43,12 +50,19 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
     public TimeSpan KadInterval { get; init; } = TimeSpan.FromMinutes(15);
     public TimeSpan ReplyTimeout { get; init; } = TimeSpan.FromSeconds(30);
     public Action<string>? Log { get; init; }
+    public ushort MyTcpPort { get; init; }
+    public RateLimiter? Limiter { get; init; }
+    /// <summary>Datos recibidos de un cliente (para sus créditos).</summary>
+    public Action<byte[], int>? OnPeerData { get; init; }
+    /// <summary>Con menos fuentes vivas que esto, se piden fuentes a las que ya tenemos (intercambio de fuentes).</summary>
+    public int WantSources { get; init; } = 100;
+    public int SourcesFromExchange;
 
     public IReadOnlyCollection<SourceInfo> Sources => sources.Values.ToList();
 
-    public bool AddSource(Ed2kSource source)
+    public bool AddSource(Ed2kSource source, string origin = "")
     {
-        var info = sources.GetOrAdd(source.Key, _ => new SourceInfo(source));
+        var info = sources.GetOrAdd(source.Key, _ => new SourceInfo(source) { Origin = origin });
         // Si llega otra vez con hash de usuario (de Kad), nos lo quedamos para poder ofuscar.
         if (info.Source.UserHash is null && source.UserHash is not null) info.Source = source;
         return info.Source == source;
@@ -68,9 +82,11 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
     /// <summary>Corre hasta completar el archivo (devuelve true) o hasta que se cancele (el estado queda guardado para reanudar).</summary>
     public async Task<bool> RunAsync(CancellationToken token)
     {
+        file.Availability = PartAvailability;
         var running = new Dictionary<Task<SourceResult>, SourceInfo>();
         // Las sesiones tienen su propio token: al completarse el archivo se cortan sin esperar a la fuente más lenta.
         using var sessions = CancellationTokenSource.CreateLinkedTokenSource(token);
+        runToken = sessions.Token;
         try
         {
             while (!file.IsComplete)
@@ -102,21 +118,96 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
         }
         finally
         {
+            runToken = CancellationToken.None;
             sessions.Cancel();
             foreach (var t in running.Keys) { try { await t; } catch (Exception) { } }
             file.Save();
         }
     }
 
-    private async Task<SourceResult> RunSourceAsync(SourceInfo info, CancellationToken token)
+    /// <summary>Fuentes que podemos pasar a otro (intercambio de fuentes): las que nos dan datos o nos tienen en cola, con IP pública o de la LAN.</summary>
+    public IReadOnlyList<Ed2kSource> ShareableSources(byte[]? except = null) => sources.Values
+        .Where(s => s.State != SourceState.Dead && s.Peer is not null && (s.Bytes > 0 || s.State == SourceState.Queued))
+        .Where(s => except is null || !(s.PeerHash ?? s.Source.UserHash ?? []).AsSpan().SequenceEqual(except))
+        .Select(s => s.Source with { UserHash = s.PeerHash ?? s.Source.UserHash })
+        .ToList();
+
+    private int[]? availability;
+    private DateTime availabilityAt;
+
+    /// <summary>Cuántas fuentes vivas tienen cada parte, según su último FILESTATUS (se recalcula cada 2 s).</summary>
+    private int PartAvailability(int part)
     {
-        var session = new Ed2kSourceSession(userHash, file, info.Source)
+        var now = DateTime.UtcNow;
+        var counts = availability;
+        if (counts is null || now - availabilityAt > TimeSpan.FromSeconds(2))
         {
-            ReplyTimeout = ReplyTimeout,
-            OnData = n => { recent.Enqueue((DateTime.UtcNow, n)); info.Bytes += n; if (info.State != SourceState.Downloading) info.State = SourceState.Downloading; },
-            OnPart = p => Log?.Invoke($"Parte {p.Part + 1}/{file.PartCount} {(p.Verified ? "verificada" : "CORRUPTA, se vuelve a pedir")} ({info.Source.Key})"),
-        };
-        return await session.RunAsync(QueueWait, token);
+            counts = new int[file.PartCount];
+            foreach (var s in sources.Values.Where(s => s.State != SourceState.Dead && s.LastAvailable is { } a && a.Length == counts.Length))
+                for (int i = 0; i < counts.Length; i++) if (s.LastAvailable![i]) counts[i]++;
+            availability = counts;
+            availabilityAt = now;
+        }
+        return part < counts.Length ? counts[part] : 0;
+    }
+
+    private Ed2kSourceSession Session(SourceInfo info)
+    {
+        bool ask = sources.Values.Count(s => s.State != SourceState.Dead) < WantSources && DateTime.UtcNow - info.LastSourceAsk > SourceExchange.ReaskEvery;
+        if (ask) info.LastSourceAsk = DateTime.UtcNow;
+        return NewSession(info, ask);
+    }
+
+    private Ed2kSourceSession NewSession(SourceInfo info, bool ask) => new(userHash, file, info.Source)
+    {
+        AskForSources = ask,
+        OnSources = list =>
+        {
+            int added = 0;
+            foreach (var s in list.Where(s => !s.EndPoint.Equals(info.Source.EndPoint)))
+            {
+                bool isNew = !sources.ContainsKey(s.Key);
+                AddSource(s, "intercambio");
+                if (isNew) added++;
+            }
+            Interlocked.Add(ref SourcesFromExchange, added);
+            if (list.Count > 0) Log?.Invoke($"Intercambio de fuentes: {info.Source.Key} nos pasa {list.Count} ({added} nuevas)");
+        },
+        ReplyTimeout = ReplyTimeout,
+        MyTcpPort = MyTcpPort,
+        Limiter = Limiter,
+        OnHello = h => info.PeerHash = h.UserHash,
+        OnStatus = a => info.LastAvailable = a,
+        OnData = n =>
+        {
+            recent.Enqueue((DateTime.UtcNow, n));
+            info.Bytes += n;
+            if (info.State != SourceState.Downloading) info.State = SourceState.Downloading;
+            if (info.PeerHash is { } h) OnPeerData?.Invoke(h, n);
+        },
+        OnPart = p => Log?.Invoke($"Parte {p.Part + 1}/{file.PartCount} {(p.Verified ? "verificada" : "CORRUPTA, se vuelve a pedir")} ({info.Source.Key})"),
+    };
+
+    private Task<SourceResult> RunSourceAsync(SourceInfo info, CancellationToken token) => Session(info).RunAsync(QueueWait, token);
+
+    private CancellationToken runToken = CancellationToken.None;
+
+    /// <summary>
+    /// Una fuente que nos tenía en cola nos llama para darnos hueco (ACCEPTUPLOADREQ en una conexión entrante).
+    /// Si es de esta descarga y no hay ya una sesión con ella, se baja por esa conexión. Devuelve false si no es nuestra.
+    /// </summary>
+    public async Task<bool> TryAcceptGrantAsync(Ed2kConnection conn, Ed2kHello peer, CancellationToken token)
+    {
+        if (file.IsComplete || runToken == CancellationToken.None) return false;
+        var info = sources.Values.FirstOrDefault(s => s.State is SourceState.Queued or SourceState.Waiting && s.LastAvailable is not null
+            && ((s.PeerHash ?? s.Source.UserHash) is { } h && h.AsSpan().SequenceEqual(peer.UserHash)));
+        if (info is null) return false;
+        info.State = SourceState.Downloading;
+        using var both = CancellationTokenSource.CreateLinkedTokenSource(token, runToken);
+        var task = NewSession(info, ask: false).RunGrantedAsync(conn, peer, info.LastAvailable!, both.Token);
+        try { await task; } catch (Exception) { }
+        Settle(info, task);
+        return true;
     }
 
     private void Settle(SourceInfo info, Task<SourceResult> task)
@@ -142,7 +233,8 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
             case SourceOutcome.Queued:
                 info.State = SourceState.Queued;
                 info.QueueRank = r.QueueRank;
-                info.NextTry = now + (r.Bytes > 0 ? TimeSpan.FromSeconds(30) : Reask);
+                // Si nos ha dado datos y nos ha devuelto a la cola (fin de su hueco), se vuelve a pedir pronto.
+                info.NextTry = now + (r.Bytes > 0 ? TimeSpan.FromSeconds(Math.Min(30, Reask.TotalSeconds)) : Reask);
                 break;
             case SourceOutcome.NothingNeeded:
                 info.State = SourceState.NothingNeeded;
@@ -180,7 +272,7 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
             {
                 var (found, report) = await kad.FindSourcesAsync(file.Link.Hash, (ulong)file.Link.Size, TimeSpan.FromSeconds(8), token: token);
                 int added = found.Where(s => s.Direct)
-                    .Count(s => AddSource(new Ed2kSource(new(s.Address!, s.TcpPort), s.UserHash, s.CryptOptions)));
+                    .Count(s => AddSource(new Ed2kSource(new(s.Address!, s.TcpPort), s.UserHash, s.CryptOptions), "kad"));
                 Log?.Invoke($"Kad: {found.Count} fuentes ({found.Count(s => s.Direct)} directas, {added} nuevas) de {report.NodesAnswered} nodos");
             }
             catch (Exception e) when (e is not OperationCanceledException) { Log?.Invoke("Kad: " + e.Message); }

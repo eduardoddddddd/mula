@@ -23,6 +23,10 @@ public static class KadOp
     public const byte PublishKeyReq = 0x43;
     public const byte PublishSourceReq = 0x44;
     public const byte PublishRes = 0x4B;
+    public const byte FirewalledReq = 0x50;
+    public const byte Firewalled2Req = 0x53;
+    public const byte FirewalledRes = 0x58;
+    public const byte FirewalledAckRes = 0x59;
     public const byte Ping = 0x60;
     public const byte Pong = 0x61;
     public const byte FirewallUdp = 0x62;

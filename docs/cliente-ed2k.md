@@ -56,9 +56,9 @@ Referencia: código de aMule 3.0.1 (`github.com/amule-org/amule`, etiqueta `3.0.
   - Pruebas locales (101): varias fuentes con disponibilidad parcial y compresión, parte corrupta repetida, reanudación y modo final con una fuente muy lenta.
   - Pendiente:
     - Conectarlo a la vista Descargas de mula, en lugar de amuled.
-    - Límites de velocidad.
-    - Elegir primero las partes más raras.
-    - Intercambio de fuentes.
+    - Límites de velocidad (hecho en la fase 6).
+    - Elegir primero las partes más raras (hecho en la fase 6).
+    - Intercambio de fuentes (hecho en la fase 6).
     - Reask por UDP.
 - **Producto único (27-11-2026).** mula ya no necesita aMule:
   - `mula servicio` (`src/Mula/OwnEngine.cs`) es el motor:
@@ -66,23 +66,60 @@ Referencia: código de aMule 3.0.1 (`github.com/amule-org/amule`, etiqueta `3.0.
     - Cola persistente en `descargas.json`.
     - Un servidor EC en 127.0.0.1:60780 con la parte del protocolo que usa la interfaz: autenticación, estado, cola, añadir, pausar, reanudar, cancelar, limpiar, búsqueda Kad, registro y preferencias.
   - `mula` arranca y usa ese motor por defecto (perfil `~/.mula/motor`). `--amule` vuelve al amuled de aMule Modern como salida de emergencia.
-  - En modo propio la interfaz oculta Servidores y Compartidos, y busca siempre en Kad.
+  - En modo propio la interfaz oculta Servidores (y, hasta la fase 6, Compartidos), y busca siempre en Kad.
   - Probado en rogg14:
     - `iniciar` y `estado`: Kad conectado con 17 de 30 semillas.
     - `buscar debian netinst`: 43 resultados.
     - `add` de la netinst: baja de Internet a unos 300 KB/s.
     - `parar` e `iniciar`: la cola sigue desde el 2,1 %.
     - Interfaz real capturada en pseudoconsola: «ubuntu iso» da 332 resultados en vivo y la descarga aparece en la vista Descargas.
-- Pendiente de la fase 4 que se resolvió aquí: compresión. Sigue pendiente:
-    - Compresión: no se anuncia (`DataCompVer = 0`), así que nadie nos manda OP_COMPRESSEDPART.
-    - AICH: no se anuncia.
-    - `REQUESTPARTS_I64`: escrito, pero sin probar con un archivo de más de 4 GB.
-    - Mantener el sitio en la cola sin la conexión abierta (reask UDP).
-    - Descargar de varias fuentes a la vez.
+- **Fase 6, hecha salvo lo que exige ser accesible desde fuera (28-11-2026).**
+  - Lo que incluye:
+    - `src/Ed2k/Share`: `SharedLibrary` comparte la carpeta de completos, las de `SharedDirs` y las partes verificadas de las descargas en curso (`PartFile` implementa `IShareable`). Los hashes se guardan en `compartidos.json`; la primera vez salen del `known.met` de aMule si cuadran nombre, tamaño y fecha.
+    - `src/Ed2k/Upload/Ed2kUploadServer.cs`, la parte servidora:
+      - Acepta conexiones en claro y ofuscadas (`Ed2kConnection.AcceptAsync`).
+      - Contesta a HELLO, REQUESTFILENAME, SETREQFILEID, HASHSETREQUEST y STARTUPLOADREQ.
+      - Sirve bloques en trozos de 10 KiB, comprimidos con zlib si el otro lo acepta y el archivo no va ya comprimido.
+      - Lleva la cola: puntuación = espera × créditos (`CreditStore`, fórmula de eMule). El hueco dura una parte o una hora; después OUTOFPARTREQS y a la cola.
+      - Cuando se libera un hueco y el siguiente no está conectado, le llama él (HELLO + ACCEPTUPLOADREQ).
+      - Atiende la prueba de cortafuegos de Kad (OP_KAD_FWTCPCHECK_ACK) y la conexión entrante con la que una fuente nos da hueco: `Ed2kDownload.TryAcceptGrantAsync` baja por ella.
+    - Límites de bajada y de subida (`RateLimiter`, cubo de fichas).
+    - Kad:
+      - Prueba de cortafuegos TCP (KADEMLIA_FIREWALLED2_REQ), y responder a la de otros.
+      - Publicar fuentes (PUBLISH_SOURCE_REQ, tipo 1/4) y palabras (PUBLISH_KEY_REQ).
+      - Guardar lo que otros publican si somos accesibles por UDP.
+    - Rarest first: `PartFile.Reserve` empieza por la parte que menos fuentes tienen, según su último FILESTATUS.
+    - Intercambio de fuentes SX1 v4 (OP_REQUESTSOURCES / OP_ANSWERSOURCES), en los dos sentidos.
+    - En el motor:
+      - `TcpPort` fijo en `mula.conf`.
+      - Prueba de cortafuegos al arrancar y cada hora. Solo si es accesible publica fuentes (cada 5 h) y palabras (cada 24 h).
+      - Vista Compartidos, cabecera Kad con HighID/LowID, y resumen en `mula estado`.
+  - Prueba real con aMule: el aMule 3.0.1 de la Ally bajó de mula un archivo de 30 MB, ofuscado y en un solo hueco, y lo dio por bueno (lo movió a completos). Para eso hubo que desactivar un momento su filtro de IP de la LAN; luego se restauró.
+  - Prueba real con Kad: 6 nodos de Internet contestan a la prueba de cortafuegos con nuestra IP pública. Sin el puerto abierto en el router no conecta ninguno: LowID, como se espera.
+  - Prueba real del intercambio de fuentes: pedir fuentes no hace que los aMule de Internet nos corten. Con la netinst de Debian (3 fuentes en Kad) ninguna nos pasó fuentes nuevas.
+  - Pruebas locales (138):
+    - Subida mula → mula ofuscada.
+    - Cola de un hueco con rotación y llamada de vuelta.
+    - Límite de subida, partes a medias, caché y known.met.
+    - Créditos, rarest first, intercambio de fuentes (formato v1, v3 y v4, y una descarga que descubre otra fuente) y compresión.
+    - Publicación y prueba de cortafuegos en una red Kad simulada.
+  - Pendiente:
+    - Sin probar fuera: ser HighID de verdad (publicar y recibir peticiones de Internet). Hace falta abrir `TcpPort` en el router y en el cortafuegos de Windows.
+    - LowID «buddy» o callback UDP (tipos de fuente 3, 5 y 6).
+    - Prueba de cortafuegos UDP: mientras no la haya, decimos que el UDP tiene cortafuegos y nadie nos usa como nodo de índice.
+    - Reask por UDP, AICH, SecureIdent y servidores eD2k.
+    - Ofuscar los paquetes Kad que enviamos.
+    - `REQUESTPARTS_I64` con archivos de más de 4 GB: escrito, pero sin probar.
 
 Estimación (sesiones largas de agente): fases 1-3, 3-4; fase 4, 2-3; fases 5-6, 6-8 más pruebas en la red real.
 
 ## Decisiones
+
+- Intercambio de fuentes: solo SX1 (OP_REQUESTSOURCES, 16 bytes), anunciado como versión 4 en misc1. No se anuncia SX2: aMule 3.0.1 manda OP_REQUESTSOURCES2 suelto a quien dice soportarlo, pero al recibirlo comprueba que la carga mida 16 bytes, y mide 19, así que corta la conexión (`ClientTCPSocket.cpp`). Entre dos aMule no se nota porque van dentro de OP_MULTIPACKET, y eso no lo implementamos.
+- Tras OUTOFPARTREQS no se manda CANCELTRANSFER: el que sube nos ha devuelto a su cola, y despedirse nos haría perder el puesto.
+- Saludo: se anuncia nuestro puerto TCP con ID 0. aMule nos trata entonces como HighID con la IP del socket, y cuando nos toca nos llama para darnos hueco. Si el puerto no es accesible, no pasa nada: volvemos a preguntar por TCP cada 10 min.
+- No se publican fuentes en Kad sin una prueba de cortafuegos superada en la última hora y cuarto: con LowID y sin «buddy», aMule tampoco publica (nadie podría conectarnos).
+- aMule descarta siempre las fuentes en 127.0.0.0/8 (`IsGoodIP`). Para probar en una sola máquina hay que usar su IP de la LAN y desactivar `FilterLanIPs`.
 
 - Los nodos Kad v6 o superiores contestan al HELLO **cifrado con nuestro ID Kad**, aunque se lo pidamos en claro (`SendMyDetails` con `cryptTargetID`). Por eso el descifrado (`KadCrypt`) se adelantó a la fase 2:
   - Clave = MD5(ID Kad, 16 bytes, mismo orden que `WriteUInt128`, + 2 bytes aleatorios).

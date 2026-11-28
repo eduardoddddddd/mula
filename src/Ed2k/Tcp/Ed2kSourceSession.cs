@@ -32,6 +32,16 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
     /// <summary>Se llama con cada trozo de datos recibido (para medir velocidad).</summary>
     public Action<int>? OnData { get; init; }
     public Action<PartCompletion>? OnPart { get; init; }
+    /// <summary>Saludo del otro (su hash de usuario, para créditos y para reconocerle si nos llama).</summary>
+    public Action<Ed2kHello>? OnHello { get; init; }
+    /// <summary>Partes que tiene (FILESTATUS), para poder seguir si nos da hueco por otra conexión.</summary>
+    public Action<bool[]>? OnStatus { get; init; }
+    /// <summary>Nuestro puerto TCP: con él, quien nos tenga en cola puede llamarnos para darnos hueco.</summary>
+    public ushort MyTcpPort { get; init; }
+    public RateLimiter? Limiter { get; init; }
+    /// <summary>Pedirle sus fuentes (OP_REQUESTSOURCES) si lo soporta. La respuesta llega por <see cref="OnSources"/>.</summary>
+    public bool AskForSources { get; init; }
+    public Action<IReadOnlyList<Ed2kSource>>? OnSources { get; init; }
 
     private sealed class Pending(BlockRange range)
     {
@@ -48,10 +58,12 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
         if (source.RequiresObfuscation && !source.CanObfuscate) return new(SourceOutcome.Failed, "exige ofuscación y no tenemos su hash de usuario");
 
         await using var conn = await Ed2kConnection.ConnectAsync(source.EndPoint, source.CanObfuscate ? source.UserHash : null, ConnectTimeout, token);
+        conn.ReceiveLimiter = Limiter;
 
-        await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.Hello, Ed2kHello.Mine(userHash, nick).Encode(isHello: true), token);
+        await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.Hello, Ed2kHello.Mine(userHash, nick, MyTcpPort).Encode(isHello: true), token);
         var peer = Ed2kHello.Parse((await WaitForAsync(conn, p => !p.IsEmule && p.Opcode == Ed2kOp.HelloAnswer, ReplyTimeout, token))!.Payload, isHello: false);
-        string who = $"{peer.Software}{(peer.Mod is { } m ? $" [{m}]" : "")}";
+        OnHello?.Invoke(peer);
+        string who = Who(peer);
         Log?.Invoke($"{source.Key}: {who}{(conn.Obfuscated ? ", ofuscado" : "")}");
         SourceResult Result(SourceOutcome o, string detail, uint? rank = null, long bytes = 0, int ok = 0, int bad = 0) => new(o, detail, who, rank, bytes, ok, bad, conn.Obfuscated);
 
@@ -68,6 +80,10 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
             if (p.Opcode == Ed2kOp.ReqFileNameAnswer) gotName = true;
             else available = ParseStatus(p.Payload, file.PartCount);
         }
+        OnStatus?.Invoke(available);
+        // Intercambio de fuentes: después de SETREQFILEID, como aMule (si no, no sabe de qué archivo le hablamos).
+        if (AskForSources && peer.SourceExchangeVersion >= 1)
+            await conn.SendAsync(Ed2kOp.EmuleProt, Ed2kOp.RequestSources, link.Hash, token);
         if (!Enumerable.Range(0, file.PartCount).Any(i => available[i] && !file.IsPartDone(i)))
             return Result(SourceOutcome.NothingNeeded, $"tiene {available.Count(x => x)}/{file.PartCount} partes y ninguna nos falta");
 
@@ -101,11 +117,35 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
             Log?.Invoke($"{source.Key}: en cola, puesto {rank}");
         }
         Log?.Invoke($"{source.Key}: subida aceptada");
+        return await TransferAsync(conn, available, who, rank, large, token);
+    }
+
+    /// <summary>
+    /// Alguien que nos tenía en cola nos llama (conexión entrante, ya con HELLO) y nos da hueco: se piden bloques directamente
+    /// con las partes que nos dijo tener la última vez.
+    /// </summary>
+    public async Task<SourceResult> RunGrantedAsync(Ed2kConnection conn, Ed2kHello peer, bool[] available, CancellationToken token = default)
+    {
+        conn.ReceiveLimiter = Limiter;
+        OnHello?.Invoke(peer);
+        string who = Who(peer);
+        if (file.NeedsHashSet) return new(SourceOutcome.Failed, "nos dio hueco, pero aún no tenemos el hashset", who);
+        Log?.Invoke($"{source.Key}: {who} nos llama y nos da hueco{(conn.Obfuscated ? " (ofuscado)" : "")}");
+        return await TransferAsync(conn, available, who, null, file.Link.Size > uint.MaxValue, token);
+    }
+
+    private static string Who(Ed2kHello peer) => $"{peer.Software}{(peer.Mod is { } m ? $" [{m}]" : "")}";
+
+    private async Task<SourceResult> TransferAsync(Ed2kConnection conn, bool[] available, string who, uint? rank, bool large, CancellationToken token)
+    {
+        var link = file.Link;
+        SourceResult Result(SourceOutcome o, string detail, uint? r = null, long bytes = 0, int ok = 0, int bad = 0) => new(o, detail, who, r, bytes, ok, bad, conn.Obfuscated);
 
         // Bloques.
         var inFlight = new List<Pending>();
         long bytes = 0;
         int ok = 0, bad = 0;
+        bool cut = false;
         try
         {
             while (true)
@@ -121,7 +161,11 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
                 var p = (await WaitForAsync(conn, p => p.IsEmule ? p.Opcode is Ed2kOp.SendingPartI64 or Ed2kOp.CompressedPart or Ed2kOp.CompressedPartI64
                                                                  : p.Opcode is Ed2kOp.SendingPart or Ed2kOp.OutOfPartReqs or Ed2kOp.CancelTransfer, ReplyTimeout, token))!;
                 if (!p.IsEmule && p.Opcode is Ed2kOp.OutOfPartReqs or Ed2kOp.CancelTransfer)
+                {
+                    // OUTOFPARTREQS: se acabó nuestro hueco y volvemos a su cola; no hay que despedirse o perderíamos el puesto.
+                    cut = true;
                     return Result(SourceOutcome.Queued, "cortó la subida", rank, bytes, ok, bad);
+                }
                 if (!p.Payload.AsSpan(0, 16).SequenceEqual(link.Hash)) continue;
 
                 Pending? done = p.Opcode is Ed2kOp.CompressedPart or Ed2kOp.CompressedPartI64 && p.IsEmule
@@ -143,7 +187,7 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
         finally
         {
             foreach (var b in inFlight) file.Release(b.Range);
-            try { await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.CancelTransfer, [], CancellationToken.None); } catch (IOException) { } catch (ObjectDisposedException) { }
+            if (!cut) try { await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.CancelTransfer, [], CancellationToken.None); } catch (IOException) { } catch (ObjectDisposedException) { }
         }
     }
 
@@ -214,7 +258,7 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
     }
 
     /// <summary>Lee paquetes hasta que llega uno que cumple la condición; los demás (EMULEINFO, comentarios…) se ignoran.</summary>
-    private static async Task<Ed2kPacket?> WaitForAsync(Ed2kConnection conn, Func<Ed2kPacket, bool> match, TimeSpan timeout, CancellationToken token, bool allowTimeout = false)
+    private async Task<Ed2kPacket?> WaitForAsync(Ed2kConnection conn, Func<Ed2kPacket, bool> match, TimeSpan timeout, CancellationToken token, bool allowTimeout = false)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
         limit.CancelAfter(timeout);
@@ -224,6 +268,15 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
             {
                 var p = await conn.ReceiveAsync(limit.Token);
                 if (match(p)) return p;
+                if (p.IsEmule && p.Opcode == Ed2kOp.AnswerSources && OnSources is { } onSources)
+                {
+                    try
+                    {
+                        var (hash, list) = SourceExchange.Parse(p.Payload);
+                        if (hash.AsSpan().SequenceEqual(file.Link.Hash)) onSources(list);
+                    }
+                    catch (Exception e) when (e is InvalidDataException or EndOfStreamException) { }
+                }
             }
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)

@@ -29,16 +29,18 @@ public sealed record ServerItem(string Address, ushort Port, string Name, ulong 
     }
 }
 
-public sealed record NetworkState(bool Connected, bool Connecting, bool KadConnected, bool KadRunning, ulong? ClientId, ServerItem? Server)
+public sealed record NetworkState(bool Connected, bool Connecting, bool KadConnected, bool KadRunning, ulong? ClientId, ServerItem? Server, bool KadFirewalled = false)
 {
     public string Ed2kText => Connected ? $"Conectado · {(ClientId is null ? "ID desconocida" : ClientId < 16777216 ? "LowID" : "HighID")}" : Connecting ? "Conectando…" : "Desconectado";
     public string KadText => KadConnected ? "Conectado" : KadRunning ? "Conectando" : "Inactivo";
+    /// <summary>Con el motor propio: Kad y si nuestro TCP es accesible (bit 3 = con cortafuegos).</summary>
+    public string KadIdText => KadConnected ? $"Conectado · {(KadFirewalled ? "LowID" : "HighID")}" : KadText;
     public static NetworkState FromTag(EcTag tag)
     {
         ulong flags = tag.Number;
         var server = tag.Find(0x500);
         return new((flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0, (flags & 16) != 0,
-            tag.Find(6)?.Number, server is null ? null : ServerItem.FromTag(server));
+            tag.Find(6)?.Number, server is null ? null : ServerItem.FromTag(server), (flags & 8) != 0);
     }
 }
 

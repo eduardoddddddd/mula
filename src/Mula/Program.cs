@@ -101,8 +101,9 @@ try
             var client = engine.Client!;
             var stats = await client.RequestAsync(new(0x0a, EcTag.Integer(4, 0)));
             var net = NetworkState.FromTag(stats.Find(5) ?? throw new InvalidDataException("Falta el estado de red."));
-            Console.WriteLine(engine.IsOwn ? $"{engine.DisplayName} · Kad {net.KadText}" : $"aMule {engine.Version} · eD2k {net.Ed2kText}{(net.Connected && net.Server is { } s ? $" ({s.Name})" : "")} · Kad {net.KadText}");
+            Console.WriteLine(engine.IsOwn ? $"{engine.DisplayName} · Kad {net.KadIdText}" : $"aMule {engine.Version} · eD2k {net.Ed2kText}{(net.Connected && net.Server is { } s ? $" ({s.Name})" : "")} · Kad {net.KadText}");
             Console.WriteLine($"↓ {DownloadItem.FormatBytes(stats.Find(0x201)?.Number ?? 0)}/s  ↑ {DownloadItem.FormatBytes(stats.Find(0x200)?.Number ?? 0)}/s");
+            if (stats.Find(0x2F0)?.String is { } summary) Console.WriteLine(summary);
             Console.WriteLine($"Completas: {engine.IncomingPath}  ·  Temporales: {engine.TempPath}");
             foreach (var d in (await client.GetDownloadsAsync()).OrderBy(d => d.IsComplete).ThenBy(d => d.Name))
                 Console.WriteLine($"  {d.ProgressText,8}  {d.SpeedText,11}  {d.StateText,-12} {TextWidth.Clean(d.Name)}");

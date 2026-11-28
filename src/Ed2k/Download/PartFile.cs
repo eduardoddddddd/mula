@@ -16,7 +16,7 @@ public sealed record PartCompletion(int Part, bool Verified);
 /// verificadas y bloques sueltos ya escritos), para poder reanudar. Lo comparten todas las fuentes: cada una reserva
 /// bloques, los escribe y, al cerrarse una parte, se verifica con MD4 contra el hashset.
 /// </summary>
-public sealed class PartFile : IAsyncDisposable
+public sealed class PartFile : IAsyncDisposable, Share.IShareable
 {
     private sealed record State(string Name, long Size, string Hash, string[]? PartHashes, string DoneParts, long[] DoneBlocks, long Corrupted);
 
@@ -34,6 +34,8 @@ public sealed class PartFile : IAsyncDisposable
     public string StatePath => DataPath + ".json";
     public int PartCount { get; }
     public long CorruptedBytes { get; private set; }
+    /// <summary>Cuántas fuentes tienen cada parte (lo pone el gestor de descargas). Sin él, se elige al azar.</summary>
+    public Func<int, int>? Availability { get; set; }
 
     private PartFile(Ed2kFileLink link, string dataPath, FileStream data)
     {
@@ -77,6 +79,21 @@ public sealed class PartFile : IAsyncDisposable
     public long PartLength(int part) => Math.Max(0, Math.Min(Ed2kHash.PartSize, Link.Size - part * Ed2kHash.PartSize));
 
     public bool NeedsHashSet { get { lock (gate) return partHashes is null; } }
+    public string? LocalPath => DataPath;
+    public IReadOnlyList<byte[]>? PartHashes { get { lock (gate) return partHashes; } }
+    /// <summary>Solo se sube lo verificado con MD4.</summary>
+    public bool HasPart(int part) { lock (gate) return partHashes is not null && part >= 0 && part < PartCount && partDone[part] && PartLength(part) > 0; }
+
+    public async Task ReadAsync(long offset, Memory<byte> buffer, CancellationToken token = default)
+    {
+        await io.WaitAsync(token);
+        try
+        {
+            data.Position = offset;
+            await data.ReadExactlyAsync(buffer, token);
+        }
+        finally { io.Release(); }
+    }
     public bool IsComplete { get { lock (gate) return partDone.All(x => x); } }
     public int DoneParts { get { lock (gate) return partDone.Count(x => x); } }
     public bool IsPartDone(int part) { lock (gate) return partDone[part]; }
@@ -114,7 +131,8 @@ public sealed class PartFile : IAsyncDisposable
 
     /// <summary>
     /// Reserva un bloque pendiente de una parte que la fuente tenga. Primero termina partes empezadas (se verifican antes);
-    /// si no, elige una parte al azar para que cada fuente no empiece por la misma.
+    /// si no, la parte más rara entre las fuentes conocidas («rarest first»: si se va la única fuente de una parte, no nos
+    /// quedamos al 99 %, y lo que subimos vale más), y entre las igual de raras, una al azar para que no coincidan.
     /// </summary>
     public BlockRange? Reserve(IReadOnlyList<bool> available)
     {
@@ -129,6 +147,11 @@ public sealed class PartFile : IAsyncDisposable
             {
                 var fresh = candidates.Where(i => BlocksOf(i).Any(Free)).ToList();
                 if (fresh.Count == 0) return null;
+                if (Availability is { } count)
+                {
+                    int rarest = fresh.Min(count);
+                    fresh = fresh.Where(i => count(i) == rarest).ToList();
+                }
                 part = fresh[Random.Shared.Next(fresh.Count)];
             }
             var block = BlocksOf(part.Value).First(Free);

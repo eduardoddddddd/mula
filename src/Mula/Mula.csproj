@@ -3,7 +3,7 @@
     <OutputType>Exe</OutputType>
     <AssemblyName>mula</AssemblyName>
     <RootNamespace>Mula</RootNamespace>
-    <Version>0.2.0</Version>
+    <Version>0.3.0</Version>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Amule\Amule.csproj" />

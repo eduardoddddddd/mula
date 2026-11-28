@@ -118,7 +118,7 @@ sealed partial class App
                 if (net.Connected && net.Server is { } server) right.Add(TextWidth.Fit(server.Name, 22).TrimEnd() + "   ", Theme.Muted);
             }
             right.Add("Kad ", Theme.Muted).Add(net.KadConnected ? "●" : "○", net.KadConnected ? Theme.Ok : net.KadRunning ? Theme.Warn : Theme.Muted);
-            if (engine.IsOwn) right.Add(" " + net.KadText);
+            if (engine.IsOwn) right.Add(" " + net.KadIdText);
             right.Add("   ↓ ", Theme.Info).Add(DownloadItem.FormatBytes(speedDown) + "/s");
             right.Add("  ↑ ", Theme.Accent).Add(DownloadItem.FormatBytes(speedUp) + "/s ");
         }

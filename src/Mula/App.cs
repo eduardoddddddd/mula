@@ -9,9 +9,9 @@ enum Tone { Info, Ok, Warn, Error }
 
 sealed partial class App(Engine engine, bool autoStart)
 {
-    // El motor propio solo usa Kad y aún no comparte: sin pestañas de Servidores ni Compartidos.
+    // El motor propio solo usa Kad: sin pestaña de Servidores.
     private readonly View[] Tabs = engine.IsOwn
-        ? [View.Descargas, View.Buscar, View.Registro]
+        ? [View.Descargas, View.Buscar, View.Compartidos, View.Registro]
         : [View.Descargas, View.Buscar, View.Servidores, View.Compartidos, View.Registro];
     private readonly Terminal term = new();
     private readonly Channel<TermEvent> events = Channel.CreateUnbounded<TermEvent>();

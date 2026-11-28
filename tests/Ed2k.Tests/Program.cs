@@ -336,6 +336,9 @@ try
         Check(File.ReadAllBytes(final).SequenceEqual(big), "reanudar: archivo correcto");
         await pf2.DisposeAsync();
     }
+
+    // ===================== Fase 6 =====================
+    await Phase6.RunAsync(Check, tempRoot, big, content);
 }
 finally
 {

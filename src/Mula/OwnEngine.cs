@@ -8,16 +8,18 @@ using AmuleModern.Amule;
 using Mula.Ed2k;
 using Mula.Ed2k.Download;
 using Mula.Ed2k.Kad;
+using Mula.Ed2k.Share;
+using Mula.Ed2k.Upload;
 
 namespace Mula;
 
 /// <summary>
-/// Motor propio de mula (<c>mula servicio</c>): Kad, descargas con varias fuentes y un servidor EC en 127.0.0.1 que
-/// imita la parte de amuled que usa la interfaz. Corre en segundo plano y sobrevive al cierre de la sesión SSH.
+/// Motor propio de mula (<c>mula servicio</c>): Kad, descargas con varias fuentes, compartidos y subida, y un servidor EC
+/// en 127.0.0.1 que imita la parte de amuled que usa la interfaz. Corre en segundo plano y sobrevive al cierre de SSH.
 /// </summary>
 sealed class OwnEngine : IAsyncDisposable
 {
-    public const string Version = "mula 0.2";
+    public const string Version = "mula 0.3";
 
     private sealed record Saved(string Link, bool Paused, string? FinalPath);
 
@@ -41,9 +43,18 @@ sealed class OwnEngine : IAsyncDisposable
     private readonly ConcurrentQueue<string> log = new();
     private readonly SemaphoreSlim listGate = new(1, 1);
     private readonly byte[] userHash;
+    private readonly SharedLibrary library;
+    private readonly CreditStore credits;
+    private readonly RateLimiter downLimiter = new();
+    private Ed2kUploadServer? uploads;
     private KadNode? kad;
     private uint nextEcId = 1;
     private uint limitDown, limitUp;
+    private DateTime lastFirewallAck = DateTime.MinValue;
+
+    // Publicación en Kad: cuándo se publicó cada fuente y cada palabra.
+    private readonly ConcurrentDictionary<string, DateTime> publishedSources = new();
+    private readonly ConcurrentDictionary<string, DateTime> publishedKeywords = new();
 
     // Búsqueda en curso
     private readonly ConcurrentDictionary<string, KadFileResult> results = new();
@@ -53,10 +64,17 @@ sealed class OwnEngine : IAsyncDisposable
     {
         this.profile = profile;
         userHash = Mula.Ed2k.Tcp.UserHash.LoadOrCreate(Path.Combine(profile.Root, "userhash"));
+        library = new SharedLibrary { Log = Log };
+        credits = new CreditStore(Path.Combine(profile.Root, "creditos.json"));
+        limitDown = profile.MaxDownload;
+        limitUp = profile.MaxUpload;
+        downLimiter.BytesPerSecond = limitDown * 1024L;
     }
 
     private string ListPath => Path.Combine(profile.Root, "descargas.json");
     private string NodesPath => Path.Combine(profile.Root, "nodes.dat");
+    private bool TcpOpen => DateTime.UtcNow - lastFirewallAck < TimeSpan.FromMinutes(75);
+    private ushort TcpPort => (ushort)(uploads?.Port ?? 0);
 
     public static async Task<int> RunAsync(string profileDir)
     {
@@ -66,8 +84,10 @@ sealed class OwnEngine : IAsyncDisposable
         try { listener.Start(); }
         catch (SocketException) { Console.Error.WriteLine($"mula servicio: el puerto EC {profile.EcPort} ya está ocupado (¿otro motor en marcha?)."); return 1; }
         engine.Log($"Motor propio en marcha · EC 127.0.0.1:{profile.EcPort} · completos en {profile.IncomingDir}");
+        engine.StartUploads();
         await engine.LoadListAsync();
         _ = Task.Run(engine.KadLoopAsync);
+        _ = Task.Run(engine.ShareLoopAsync);
         try
         {
             while (!engine.life.IsCancellationRequested)
@@ -89,6 +109,69 @@ sealed class OwnEngine : IAsyncDisposable
         try { File.AppendAllText(Path.Combine(profile.Root, "mula.log"), line + Environment.NewLine); } catch (IOException) { }
     }
 
+    // ---------------- Subida ----------------
+
+    private void StartUploads()
+    {
+        try
+        {
+            var server = new Ed2kUploadServer(library, userHash, credits, profile.TcpPort)
+            {
+                Slots = profile.UploadSlots,
+                Log = Log,
+                OnUploadAccepted = AcceptGrantAsync,
+                // Intercambio de fuentes: las que conocemos de un archivo que también estamos bajando.
+                SourcesFor = (hash, requester) => items.GetValueOrDefault(Convert.ToHexString(hash))?.Manager?.ShareableSources(requester) ?? [],
+                OnFirewallAck = ep =>
+                {
+                    bool was = TcpOpen;
+                    lastFirewallAck = DateTime.UtcNow;
+                    if (kad is { } k) k.TcpFirewalled = false;
+                    if (!was) Log($"Kad: {ep.Address} ha conectado a nuestro TCP {TcpPort}: somos accesibles (HighID)");
+                },
+            };
+            server.Limiter.BytesPerSecond = limitUp * 1024L;
+            server.Start();
+            uploads = server;
+            Log($"Subida: escuchando en TCP {server.Port}, {server.Slots} huecos{(limitUp > 0 ? $", límite {limitUp} KiB/s" : "")}");
+        }
+        catch (SocketException e) { Log($"Subida: no puedo escuchar en TCP {profile.TcpPort} ({e.Message}); solo se descargará."); }
+    }
+
+    /// <summary>Una fuente nos llama para darnos hueco: la conexión pasa a la descarga que la tenga en cola.</summary>
+    private async Task<bool> AcceptGrantAsync(Mula.Ed2k.Tcp.Ed2kConnection conn, Mula.Ed2k.Tcp.Ed2kHello peer, CancellationToken token)
+    {
+        foreach (var item in items.Values)
+            if (item.Manager is { } m && await m.TryAcceptGrantAsync(conn, peer, token)) return true;
+        return false;
+    }
+
+    /// <summary>Compartidos: escanea al arrancar y cada hora (o con /recargar).</summary>
+    private async Task ShareLoopAsync()
+    {
+        try
+        {
+            while (!life.IsCancellationRequested)
+            {
+                await RescanAsync();
+                credits.Save();
+                await Task.Delay(TimeSpan.FromHours(1), life.Token);
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private async Task RescanAsync()
+    {
+        try
+        {
+            var folders = new[] { profile.IncomingDir }.Concat(profile.SharedDirs).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            await library.ScanAsync(folders, Path.Combine(profile.Root, "compartidos.json"), profile.AmuleKnownMet, life.Token);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception e) { Log("Compartidos: " + e.Message); }
+    }
+
     // ---------------- Kad ----------------
 
     private async Task KadLoopAsync()
@@ -99,7 +182,8 @@ sealed class OwnEngine : IAsyncDisposable
             string idPath = Path.Combine(profile.Root, "kadid");
             UInt128 id = File.Exists(idPath) && UInt128.TryParse(File.ReadAllText(idPath).Trim(), System.Globalization.NumberStyles.HexNumber, null, out var saved) ? saved : KadIo.RandomId();
             File.WriteAllText(idPath, KadIo.IdHex(id));
-            var node = new KadNode(profile.KadPort, id);
+            var node = new KadNode(profile.KadPort, id) { TcpPort = TcpPort };
+            if (uploads is { } server) node.TcpFirewallTester = (ep, hash, options) => server.FirewallTestAsync(ep, hash ?? [], options);
             Log($"Kad: ID {KadIo.IdHex(node.Id)}, UDP {node.LocalPort}");
             while (!life.IsCancellationRequested)
             {
@@ -112,14 +196,109 @@ sealed class OwnEngine : IAsyncDisposable
                 }
                 // Refresco: una búsqueda de un ID al azar llena cubos y descarta nodos muertos.
                 await node.LookupAsync(KadIo.RandomId(), token: life.Token);
-                kad ??= node; // visible para búsquedas y descargas tras el primer arranque
+                if (kad is null)
+                {
+                    kad = node; // visible para búsquedas y descargas tras el primer arranque
+                    _ = Task.Run(PublishLoopAsync);
+                    if (uploads is not null) _ = Task.Run(() => FirewallLoopAsync(node));
+                }
                 if (node.Table.Count > 0) NodesDat.Write(NodesPath, node.Table.All());
-                await Task.Delay(node.Table.Count < 20 ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(10), life.Token);
+                await Task.Delay(node.Table.Count < 20 ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(5), life.Token);
             }
         }
         catch (OperationCanceledException) { }
         catch (Exception e) { Log("Kad: " + e.Message); }
     }
+
+    /// <summary>Prueba de cortafuegos a los 20 s de tener Kad y luego cada hora.</summary>
+    private async Task FirewallLoopAsync(KadNode node)
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(20), life.Token);
+            while (!life.IsCancellationRequested)
+            {
+                if (node.Table.Count >= 10) await FirewallCheckAsync(node);
+                await Task.Delay(TimeSpan.FromHours(1), life.Token);
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    /// <summary>
+    /// Prueba de cortafuegos TCP (KADEMLIA_FIREWALLED2_REQ): si en 45 s ningún nodo ha conectado a nuestro puerto, somos LowID
+    /// y no publicamos fuentes (nadie podría conectarnos).
+    /// </summary>
+    private async Task FirewallCheckAsync(KadNode node)
+    {
+        try
+        {
+            var started = DateTime.UtcNow;
+            var ips = await node.RequestFirewallCheckAsync(userHash, TcpPort, 0x01, token: life.Token);
+            await Task.Delay(TimeSpan.FromSeconds(45), life.Token);
+            bool open = lastFirewallAck >= started;
+            if (!open) node.TcpFirewalled = !TcpOpen;
+            Log($"Kad: prueba de cortafuegos con {ips.Count} nodos · IP pública {node.PublicIp?.ToString() ?? "?"} · TCP {TcpPort} {(open ? "accesible (HighID)" : TcpOpen ? "accesible en la prueba anterior" : "cerrado (LowID): no se publican fuentes")}");
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception e) { Log("Kad, prueba de cortafuegos: " + e.Message); }
+    }
+
+    /// <summary>
+    /// Cada minuto, si somos accesibles: publica como fuente cada compartido (cada 5 h, como KADEMLIAREPUBLISHTIMES) y cada
+    /// palabra de sus nombres (cada 24 h), con pausas para no saturar la red.
+    /// </summary>
+    private async Task PublishLoopAsync()
+    {
+        try
+        {
+            while (!life.IsCancellationRequested)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), life.Token);
+                if (kad is not { } node || !TcpOpen || uploads is null) continue;
+                var now = DateTime.UtcNow;
+                var files = library.All.Where(f => f.IsComplete || Enumerable.Range(0, f.PartCount).Any(f.HasPart)).ToList();
+
+                int sources = 0;
+                foreach (var f in files.Where(f => !publishedSources.TryGetValue(f.Link.HashHex, out var at) || now - at > TimeSpan.FromHours(5)))
+                {
+                    int stored = await node.PublishSourceAsync(f.Link.Hash, f.Link.Size, userHash, TcpPort, 0x01, life.Token);
+                    publishedSources[f.Link.HashHex] = DateTime.UtcNow;
+                    if (stored > 0) sources++;
+                    await Task.Delay(TimeSpan.FromSeconds(2), life.Token);
+                    if (!TcpOpen) break;
+                }
+
+                int keywords = 0;
+                var byWord = files.Where(f => f.IsComplete)
+                    .SelectMany(f => KadKeyword.Words(f.Link.Name).Select(w => (Word: w, File: f)))
+                    .GroupBy(x => x.Word).ToList();
+                foreach (var g in byWord.Where(g => !publishedKeywords.TryGetValue(g.Key, out var at) || now - at > TimeSpan.FromHours(24)))
+                {
+                    var list = g.Select(x => new KadNode.PublishedFile(x.File.Link.Hash, x.File.Link.Name, x.File.Link.Size, 1, FileType(x.File.Link.Name))).ToList();
+                    int stored = await node.PublishKeywordAsync(g.Key, list, life.Token);
+                    publishedKeywords[g.Key] = DateTime.UtcNow;
+                    if (stored > 0) keywords++;
+                    await Task.Delay(TimeSpan.FromSeconds(3), life.Token);
+                    if (!TcpOpen) break;
+                }
+                if (sources + keywords > 0) Log($"Kad: publicadas {sources} fuentes y {keywords} palabras");
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception e) { Log("Kad, publicación: " + e.Message); }
+    }
+
+    /// <summary>Tipo de archivo de eD2k para la búsqueda (GetED2KFileTypeSearchTerm): imágenes de CD y archivadores van como «Pro».</summary>
+    private static string? FileType(string name) => Path.GetExtension(name).ToLowerInvariant() switch
+    {
+        ".mp3" or ".ogg" or ".flac" or ".wav" or ".m4a" or ".aac" or ".wma" or ".opus" => "Audio",
+        ".avi" or ".mkv" or ".mp4" or ".mpg" or ".mpeg" or ".mov" or ".wmv" or ".webm" or ".m4v" or ".ts" or ".ogm" or ".divx" => "Video",
+        ".jpg" or ".jpeg" or ".png" or ".gif" or ".bmp" or ".webp" or ".tif" or ".tiff" => "Image",
+        ".pdf" or ".epub" or ".doc" or ".docx" or ".txt" or ".mobi" or ".cbr" or ".cbz" or ".djvu" => "Doc",
+        ".iso" or ".zip" or ".rar" or ".7z" or ".exe" or ".msi" or ".bin" or ".cue" or ".img" or ".gz" or ".tar" or ".nrg" => "Pro",
+        _ => null,
+    };
 
     /// <summary>Semillas: el nodes.dat propio; si no hay, el de un perfil de aMule; si tampoco, el que lleva mula dentro.</summary>
     private IReadOnlyList<KadContact> SeedContacts()
@@ -172,6 +351,7 @@ sealed class OwnEngine : IAsyncDisposable
     {
         if (Ed2kLink.Parse(text) is not Ed2kFileLink link) throw new FormatException("Solo se pueden añadir enlaces de archivo.");
         if (items.ContainsKey(link.HashHex)) return "Ya estaba en la cola.";
+        if (library.Get(link.Hash) is { IsComplete: true } have) return $"Ya lo tienes: {have.LocalPath}";
         var item = new Item(link, nextEcId++);
         items[link.HashHex] = item;
         await OpenAsync(item);
@@ -183,6 +363,7 @@ sealed class OwnEngine : IAsyncDisposable
     private async Task OpenAsync(Item item)
     {
         item.File = await PartFile.OpenAsync(item.Link, profile.TempDir);
+        library.Add(item.File); // se comparten sus partes verificadas
         if (!item.Paused) Start(item);
     }
 
@@ -200,13 +381,19 @@ sealed class OwnEngine : IAsyncDisposable
                 for (int i = 0; i < 120 && kad is null; i++) await Task.Delay(500, cts.Token);
                 var manager = new Ed2kDownload(file, userHash, kad)
                 {
-                    Log = m => { if (m.Contains("CORRUPTA") || m.StartsWith("Kad:")) Log($"{item.Link.Name}: {m}"); },
+                    MyTcpPort = TcpPort,
+                    Limiter = downLimiter,
+                    OnPeerData = (peer, n) => credits.AddDownloaded(peer, n),
+                    Log = m => { if (m.Contains("CORRUPTA") || m.StartsWith("Kad:") || m.StartsWith("Intercambio")) Log($"{item.Link.Name}: {m}"); },
                 };
                 item.Manager = manager;
                 if (!await manager.RunAsync(cts.Token)) return;
+                var hashes = file.PartHashes;
                 item.FinalPath = await file.FinishAsync(profile.IncomingDir, cts.Token);
+                library.Remove(file);
                 await file.DisposeAsync();
                 item.File = null;
+                if (hashes is not null) library.Add(new CompleteFile(item.FinalPath, new Ed2kHashSet(item.Link.Size, item.Link.Hash, hashes)));
                 Log($"Completado: {item.Link.Name} → {item.FinalPath}");
                 await SaveListAsync();
             }
@@ -249,6 +436,7 @@ sealed class OwnEngine : IAsyncDisposable
             await StopAsync(item);
             if (item.File is { } f)
             {
+                library.Remove(f);
                 string data = f.DataPath, state = f.StatePath;
                 await f.DisposeAsync();
                 File.Delete(data);
@@ -308,6 +496,15 @@ sealed class OwnEngine : IAsyncDisposable
         request.Tags.Where(t => t.Name == 0x300 && t.Data.Length == 16)
             .Select(t => items.GetValueOrDefault(Convert.ToHexString(t.Data))).OfType<Item>();
 
+    /// <summary>Resumen en texto para <c>mula estado</c> (etiqueta propia 0x2F0, que amuled no tiene).</summary>
+    private string Summary()
+    {
+        var up = uploads?.Snapshot() ?? [];
+        string tcp = uploads is null ? "sin TCP" : $"TCP {TcpPort} {(TcpOpen ? "accesible (HighID)" : "cerrado (LowID)")}";
+        return $"Compartidos: {library.Count}{(library.Hashing ? " (calculando hashes…)" : "")} · subiendo a {up.Count(u => u.State == UploadState.Uploading)}, " +
+               $"{up.Count(u => u.State != UploadState.Uploading)} en cola · {tcp}{(kad?.PublicIp is { } ip ? $" · IP {ip}" : "")}";
+    }
+
     private async Task<EcPacket> HandleAsync(EcPacket request)
     {
         switch (request.Operation)
@@ -315,7 +512,9 @@ sealed class OwnEngine : IAsyncDisposable
             case 0x0a: // estadísticas
             {
                 ulong down = (ulong)items.Values.Sum(i => i.Manager?.Status().Speed ?? 0);
-                return new(0x0c, EcTag.Integer(0x201, down), EcTag.Integer(0x200, 0), Network());
+                ulong up = (ulong)(uploads?.Speed ?? 0);
+                int queue = uploads?.Snapshot().Count(u => u.State != UploadState.Uploading) ?? 0;
+                return new(0x0c, EcTag.Integer(0x201, down), EcTag.Integer(0x200, up), EcTag.Integer(0x208, (ulong)queue), EcTag.Text(0x2F0, Summary()), Network());
             }
             case 0x0b: return new(0x0c, Network());
             case 0x0d: return new(0x1f, items.Values.OrderBy(i => i.EcId).Select(DownloadTag).ToArray());
@@ -348,8 +547,11 @@ sealed class OwnEngine : IAsyncDisposable
                 return Ok();
             }
             case 0x2c: return new(0x2d);   // servidores: el motor propio solo usa Kad
-            case 0x10: return new(0x22);   // compartidos: aún no compartimos (fase 6)
-            case 0x23: case 0x48: case 0x49: case 0x2e: return Ok();
+            case 0x10: return new(0x22, library.All.OrderBy(f => f.Link.Name, StringComparer.CurrentCultureIgnoreCase).Select(SharedTag).ToArray());
+            case 0x23:
+                _ = Task.Run(RescanAsync);
+                return Ok();
+            case 0x48: case 0x49: case 0x2e: return Ok();
             case 0x35: return new(0x38, EcTag.Text(0, string.Join('\n', log)));
             case 0x37: return new(0x3a, EcTag.Text(0, ""));
             case 0x3f:
@@ -359,6 +561,9 @@ sealed class OwnEngine : IAsyncDisposable
                 var conn = request.Find(0x1300);
                 if (conn?.Find(0x1303) is { } d) limitDown = (uint)d.Number;
                 if (conn?.Find(0x1304) is { } u) limitUp = (uint)u.Number;
+                downLimiter.BytesPerSecond = limitDown * 1024L;
+                if (uploads is not null) uploads.Limiter.BytesPerSecond = limitUp * 1024L;
+                profile.SaveLimits(limitDown, limitUp);
                 return Ok();
             }
             case 0x08: return Ok();
@@ -371,9 +576,23 @@ sealed class OwnEngine : IAsyncDisposable
 
     private EcTag Network()
     {
-        // bit 2: Kad conectado; bit 4: Kad en marcha. eD2k (servidores) nunca.
-        ulong flags = (kad is { Table.Count: >= 10 } ? 4ul : 0) | (kad is not null ? 16ul : 0);
+        // bit 2: Kad conectado; bit 3: Kad con cortafuegos (LowID); bit 4: Kad en marcha. eD2k (servidores) nunca.
+        ulong flags = (kad is { Table.Count: >= 10 } ? 4ul : 0) | (kad is not null ? 16ul : 0) | (kad is not null && !TcpOpen ? 8ul : 0);
         return EcTag.Integer(5, flags);
+    }
+
+    private EcTag SharedTag(IShareable f)
+    {
+        var stats = library.Stats(f.Link);
+        return new EcTag(0x400, 9, f.Link.Hash,
+            new EcTag(0x31e, 9, f.Link.Hash),
+            EcTag.Text(0x301, f.Link.Name),
+            EcTag.Integer(0x303, (ulong)f.Link.Size),
+            EcTag.Text(0x408, f.IsComplete ? f.LocalPath ?? "" : $"(descargando) {f.LocalPath}"),
+            EcTag.Text(0x30e, f.Link.ToString()),
+            EcTag.Integer(0x403, (ulong)Interlocked.Read(ref stats.Requests)),
+            EcTag.Integer(0x401, (ulong)Interlocked.Read(ref stats.Uploaded)),
+            EcTag.Integer(0x40c, (ulong)Math.Max(0, stats.Queued)));
     }
 
     private EcTag DownloadTag(Item i)
@@ -426,19 +645,25 @@ sealed class OwnEngine : IAsyncDisposable
             await StopAsync(item);
             if (item.File is { } f) await f.DisposeAsync();
         }
+        if (uploads is not null) await uploads.DisposeAsync();
+        credits.Save();
         if (kad is { Table.Count: > 0 }) NodesDat.Write(NodesPath, kad.Table.All());
         kad?.Dispose();
     }
 }
 
 /// <summary>Perfil del motor propio: <c>~/.mula/motor/mula.conf</c> con el mismo formato clave=valor que amule.conf.</summary>
-sealed record OwnProfile(string Root, int EcPort, string EcPasswordHash, string IncomingDir, string TempDir, int KadPort, string? AmuleNodesDat)
+sealed record OwnProfile(string Root, int EcPort, string EcPasswordHash, string IncomingDir, string TempDir, int KadPort, string? AmuleNodesDat,
+    int TcpPort, uint MaxDownload, uint MaxUpload, int UploadSlots, IReadOnlyList<string> SharedDirs, string? AmuleKnownMet)
 {
     public const int DefaultEcPort = 60780;
     public static string DefaultRoot => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".mula", "motor");
     public static string ConfigFile(string root) => Path.Combine(root, "mula.conf");
 
-    /// <summary>Crea el perfil si no existe. Las descargas terminadas van, por defecto, a la carpeta de completos de aMule Modern si la hay.</summary>
+    /// <summary>
+    /// Crea el perfil si no existe y añade las claves nuevas a uno antiguo. Las descargas terminadas van, por defecto, a la carpeta
+    /// de completos de aMule Modern si la hay. El puerto TCP se elige al azar una vez (entre 20000 y 60000) y se guarda.
+    /// </summary>
     public static OwnProfile Load(string root)
     {
         Directory.CreateDirectory(root);
@@ -463,13 +688,46 @@ sealed record OwnProfile(string Root, int EcPort, string EcPasswordHash, string 
                 "KadPort=0",
             ]);
         }
-        var lines = File.ReadAllLines(conf);
+        var lines = File.ReadAllLines(conf).ToList();
         string Value(string key) => lines.FirstOrDefault(l => l.StartsWith(key + "=", StringComparison.Ordinal))?[(key.Length + 1)..].Trim() ?? "";
+        // Claves de la fase 6 en perfiles creados antes.
+        var missing = new List<string>();
+        if (Value("TcpPort") == "") missing.Add($"TcpPort={Random.Shared.Next(20000, 60000)}");
+        if (Value("MaxDownload") == "") missing.Add("MaxDownload=0");
+        if (Value("MaxUpload") == "") missing.Add("MaxUpload=0");
+        if (Value("UploadSlots") == "") missing.Add("UploadSlots=6");
+        if (Value("SharedDirs") == "") missing.Add("SharedDirs=");
+        if (missing.Count > 0)
+        {
+            File.AppendAllLines(conf, ["# Subida (fase 6): puerto TCP (ábrelo en el router para ser HighID), límites en KiB/s (0 = sin límite), huecos y carpetas extra separadas por ;", .. missing]);
+            lines = File.ReadAllLines(conf).ToList();
+        }
+        var shared = Value("SharedDirs").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Where(Directory.Exists).ToList();
+        string? knownMet = amuleProfile is null ? null : Path.Combine(amuleProfile, "known.met");
         var profile = new OwnProfile(root, int.Parse(Value("ECPort")), Value("ECPassword"), Value("IncomingDir"), Value("TempDir"),
             int.TryParse(Value("KadPort"), out int kp) ? kp : 0,
-            amuleProfile is null ? null : Path.Combine(amuleProfile, "nodes.dat"));
+            amuleProfile is null ? null : Path.Combine(amuleProfile, "nodes.dat"),
+            int.TryParse(Value("TcpPort"), out int tp) ? tp : 0,
+            uint.TryParse(Value("MaxDownload"), out uint md) ? md : 0,
+            uint.TryParse(Value("MaxUpload"), out uint mu) ? mu : 0,
+            int.TryParse(Value("UploadSlots"), out int us) && us > 0 ? us : 6,
+            shared, knownMet is not null && File.Exists(knownMet) ? knownMet : null);
         Directory.CreateDirectory(profile.IncomingDir);
         Directory.CreateDirectory(profile.TempDir);
         return profile;
+    }
+
+    /// <summary>/limites desde la interfaz: se guardan para el próximo arranque.</summary>
+    public void SaveLimits(uint down, uint up)
+    {
+        try
+        {
+            string conf = ConfigFile(Root);
+            var lines = File.ReadAllLines(conf).Select(l =>
+                l.StartsWith("MaxDownload=", StringComparison.Ordinal) ? $"MaxDownload={down}" :
+                l.StartsWith("MaxUpload=", StringComparison.Ordinal) ? $"MaxUpload={up}" : l).ToList();
+            File.WriteAllLines(conf, lines);
+        }
+        catch (IOException) { }
     }
 }

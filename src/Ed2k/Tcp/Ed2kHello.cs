@@ -11,7 +11,12 @@ public sealed record Ed2kHello(byte[] UserHash, uint ClientId, ushort Port, IRea
     public string? Mod => Tags.FirstOrDefault(t => t.Id == Ed2kClientTag.ModVersion)?.Text;
     public bool IsMule => Tags.Any(t => t.Id == Ed2kClientTag.EmuleVersion);
     public uint MuleVersion => (uint)Tag(Ed2kClientTag.EmuleVersion);
+    public ulong MiscOptions1 => Tag(Ed2kClientTag.EmuleMiscOptions1);
     public ulong MiscOptions2 => Tag(Ed2kClientTag.EmuleMiscOptions2);
+    /// <summary>Versión de intercambio de fuentes (bits 12-15 de misc1; 0 = no lo soporta).</summary>
+    public int SourceExchangeVersion => (int)((MiscOptions1 >> 12) & 0x0F);
+    /// <summary>Compresión de datos (bits 20-23 de misc1): 1 = acepta OP_COMPRESSEDPART.</summary>
+    public int DataCompVersion => (int)((MiscOptions1 >> 20) & 0x0F);
     public bool SupportsCrypt => (MiscOptions2 & (1 << 7)) != 0;
     public bool RequiresCrypt => (MiscOptions2 & (1 << 9)) != 0;
     public bool SupportsLargeFiles => (MiscOptions2 & (1 << 4)) != 0;
@@ -28,8 +33,9 @@ public sealed record Ed2kHello(byte[] UserHash, uint ClientId, ushort Port, IRea
     }
 
     /// <summary>
-    /// Nuestro saludo. Anunciamos solo lo que implementamos: compresión de datos sí; sin intercambio de fuentes, sin AICH ni UDP;
-    /// archivos grandes y ofuscación (como cliente) sí. ID 0: el otro usará la IP desde la que conectamos.
+    /// Nuestro saludo. Anunciamos solo lo que implementamos: compresión de datos, intercambio de fuentes v4 (SX1; no SX2, que
+    /// aMule 3.0.1 rechaza fuera de un multipaquete), archivos grandes y ofuscación; sin AICH ni UDP. ID 0: el otro usará la IP
+    /// desde la que conectamos.
     /// </summary>
     public static Ed2kHello Mine(byte[] userHash, string nick, ushort tcpPort = 0) => new(userHash, 0, tcpPort,
     [
@@ -38,8 +44,8 @@ public sealed record Ed2kHello(byte[] UserHash, uint ClientId, ushort Port, IRea
         Ed2kTag.Integer(Ed2kClientTag.EmuleUdpPorts, 0),
         // Compatible con aMule 3.0.1 (SO_AMULE = 3); el nombre real va en ModVersion.
         Ed2kTag.Integer(Ed2kClientTag.EmuleVersion, (3u << 24) | (3u << 17) | (0u << 10) | (1u << 7)),
-        // Misc1: unicode (bit 28), compresión de datos v1 (bits 20-23) y «no ver compartidos» (bit 2).
-        Ed2kTag.Integer(Ed2kClientTag.EmuleMiscOptions1, (1u << 28) | (1u << 20) | (1u << 2)),
+        // Misc1: unicode (bit 28), compresión de datos v1 (bits 20-23), intercambio de fuentes v4 (bits 12-15) y «no ver compartidos» (bit 2).
+        Ed2kTag.Integer(Ed2kClientTag.EmuleMiscOptions1, (1u << 28) | (1u << 20) | (4u << 12) | (1u << 2)),
         // Misc2: archivos grandes (bit 4) y soporta ofuscación (bit 7).
         Ed2kTag.Integer(Ed2kClientTag.EmuleMiscOptions2, (1u << 4) | (1u << 7)),
         Ed2kTag.String(Ed2kClientTag.ModVersion, "mula"),

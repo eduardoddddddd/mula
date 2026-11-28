@@ -24,10 +24,15 @@ public sealed class Ed2kConnection : IAsyncDisposable
     private readonly TcpClient tcp;
     private readonly NetworkStream stream;
     private Rc4? send, receive;
+    private readonly SemaphoreSlim sendGate = new(1, 1); // RC4 y el flujo exigen enviar de uno en uno
+    private byte? pushback; // primer byte ya leído al aceptar una conexión sin ofuscar
 
     public IPEndPoint Remote { get; }
     public bool Obfuscated => send is not null;
     public long BytesIn { get; private set; }
+    public long BytesOut { get; private set; }
+    /// <summary>Si se pone, cada paquete recibido espera su turno (límite de bajada).</summary>
+    public RateLimiter? ReceiveLimiter { get; set; }
 
     private Ed2kConnection(TcpClient tcp, IPEndPoint remote)
     {
@@ -59,6 +64,54 @@ public sealed class Ed2kConnection : IAsyncDisposable
         {
             tcp.Dispose();
             throw new IOException($"El otro cerró la conexión al {phase}.");
+        }
+        catch
+        {
+            tcp.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Conexión entrante. Si el primer byte no es una cabecera eD2k, el otro pide ofuscación: los 4 bytes siguientes son la parte
+    /// aleatoria y la clave sale de NUESTRO hash de usuario (parte servidora de EncryptedStreamSocket).
+    /// </summary>
+    public static async Task<Ed2kConnection> AcceptAsync(TcpClient tcp, byte[] myUserHash, TimeSpan timeout, CancellationToken token = default)
+    {
+        var remote = (IPEndPoint)tcp.Client.RemoteEndPoint!;
+        var connection = new Ed2kConnection(tcp, new IPEndPoint(remote.Address.MapToIPv4(), remote.Port));
+        tcp.NoDelay = true;
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+        limit.CancelAfter(timeout);
+        try
+        {
+            var first = await connection.ReadRawAsync(1, limit.Token);
+            if (first[0] is Ed2kOp.EdonkeyProt or Ed2kOp.EmuleProt or Ed2kOp.PackedProt)
+            {
+                connection.pushback = first[0];
+                return connection;
+            }
+            var randomPart = await connection.ReadRawAsync(4, limit.Token);
+            connection.receive = new Rc4(Key(myUserHash, MagicRequester, randomPart), discard1024: true);
+            connection.send = new Rc4(Key(myUserHash, MagicServer, randomPart), discard1024: true);
+            var head = await connection.ReadRawAsync(7, limit.Token); // magia, métodos, preferido, relleno
+            if (BinaryPrimitives.ReadUInt32LittleEndian(head) != MagicSync)
+                throw new IOException("Ofuscación entrante con una clave que no es la nuestra.");
+            if (head[6] > 0) await connection.ReadRawAsync(head[6], limit.Token);
+            int padding = RandomNumberGenerator.GetInt32(16);
+            var answer = new byte[6 + padding];
+            BinaryPrimitives.WriteUInt32LittleEndian(answer, MagicSync);
+            answer[4] = 0; // método elegido: ofuscación
+            answer[5] = (byte)padding;
+            RandomNumberGenerator.Fill(answer.AsSpan(6));
+            connection.send.Apply(answer);
+            await connection.stream.WriteAsync(answer, limit.Token);
+            return connection;
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            tcp.Dispose();
+            throw new TimeoutException("Conexión entrante sin saludo.");
         }
         catch
         {
@@ -125,19 +178,32 @@ public sealed class Ed2kConnection : IAsyncDisposable
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(1), (uint)payload.Length + 1);
         data[5] = opcode;
         payload.CopyTo(data, 6);
-        send?.Apply(data);
-        await stream.WriteAsync(data, token);
+        await sendGate.WaitAsync(token);
+        try
+        {
+            send?.Apply(data);
+            await stream.WriteAsync(data, token);
+            BytesOut += data.Length;
+        }
+        finally { sendGate.Release(); }
     }
 
     public async Task<Ed2kPacket> ReceiveAsync(CancellationToken token = default)
     {
-        var head = await ReadRawAsync(6, token);
+        byte[] head;
+        if (pushback is { } b)
+        {
+            pushback = null;
+            head = [b, .. await ReadRawAsync(5, token)];
+        }
+        else head = await ReadRawAsync(6, token);
         byte protocol = head[0];
         uint size = BinaryPrimitives.ReadUInt32LittleEndian(head.AsSpan(1));
         if (protocol is not (Ed2kOp.EdonkeyProt or Ed2kOp.EmuleProt or Ed2kOp.PackedProt))
             throw new InvalidDataException($"Cabecera de protocolo desconocida: 0x{protocol:X2}.");
         if (size is 0 or > MaxPacket) throw new InvalidDataException($"Tamaño de paquete fuera de rango: {size}.");
         var payload = await ReadRawAsync((int)size - 1, token);
+        if (ReceiveLimiter is { } limiter) await limiter.TakeAsync(payload.Length + 6, token);
         if (protocol == Ed2kOp.PackedProt)
         {
             // Paquete comprimido: zlib sobre la carga; el resultado es un paquete eMule normal.
