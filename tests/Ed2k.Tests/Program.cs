@@ -340,6 +340,7 @@ try
     // ===================== Fase 6 =====================
     await Phase6.RunAsync(Check, tempRoot, big, content);
     await Fixes6.RunAsync(Check, tempRoot, big, content);
+    await Block1.RunAsync(Check, tempRoot, content);
 }
 finally
 {

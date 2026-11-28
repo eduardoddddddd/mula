@@ -27,6 +27,8 @@ public sealed class SourceInfo(Ed2kSource source)
     public string Origin { get; internal set; } = "";
     /// <summary>Hay una sesión con ella (saliente o entrante). Solo se cambia con el cerrojo del gestor.</summary>
     internal bool Busy;
+    /// <summary>Última vez que nos dio datos o nos tuvo en cola (para guardarla con el estado).</summary>
+    public DateTime LastGood { get; internal set; }
 }
 
 public sealed record DownloadStatus(long Done, long Size, int PartsDone, int Parts, double Speed, long Corrupted,
@@ -90,6 +92,8 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
     public async Task<bool> RunAsync(CancellationToken token)
     {
         file.Availability = PartAvailability;
+        foreach (var saved in file.SavedSources)
+            if (ParseSaved(saved) is { } source) AddSource(source, "guardada");
         var running = new Dictionary<Task<SourceResult>, SourceInfo>();
         // Las sesiones tienen su propio token: al completarse el archivo se cortan sin esperar a la fuente más lenta.
         using var sessions = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -146,6 +150,7 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
             foreach (var t in inbound) { try { await t; } catch (Exception) { } }
             lock (gate)
                 foreach (var info in running.Values) { info.Busy = false; if (info.State is SourceState.Connecting or SourceState.Downloading) info.State = SourceState.Waiting; }
+            RememberGoodSources(); // también al pausar o reiniciar: las sesiones cortadas no pasan por Settle
             file.Save();
         }
     }
@@ -207,6 +212,7 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
         {
             recent.Enqueue((DateTime.UtcNow, n));
             info.Bytes += n;
+            info.LastGood = DateTime.UtcNow;
             if (info.State != SourceState.Downloading) info.State = SourceState.Downloading;
             if (info.PeerHash is { } h) OnPeerData?.Invoke(h, n);
         },
@@ -256,10 +262,32 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
         }
     }
 
+    /// <summary>Fuente como texto para el .part.json: «ip:puerto|hash|cifrado».</summary>
+    public static string SavedText(Ed2kSource s) => $"{s.EndPoint}|{(s.UserHash is { } h ? Convert.ToHexString(h) : "")}|{s.CryptOptions}";
+
+    public static Ed2kSource? ParseSaved(string text)
+    {
+        var f = text.Split('|');
+        if (f.Length < 3 || !System.Net.IPEndPoint.TryParse(f[0], out var ep) || ep.Port == 0) return null;
+        byte[]? hash = f[1].Length == 32 ? Convert.FromHexString(f[1]) : null;
+        return new Ed2kSource(ep, hash, byte.TryParse(f[2], out byte c) ? c : (byte)0);
+    }
+
+    /// <summary>Las 30 fuentes buenas más recientes (primero las que más nos han dado) van al estado del PartFile.</summary>
+    private void RememberGoodSources() =>
+        file.SavedSources = sources.Values.Where(s => s.State != SourceState.Dead && s.LastGood > DateTime.MinValue)
+            .OrderByDescending(s => s.LastGood > DateTime.UtcNow - TimeSpan.FromHours(6)).ThenByDescending(s => s.Bytes).ThenByDescending(s => s.LastGood)
+            .Take(30).Select(s => SavedText(s.Source with { UserHash = s.PeerHash ?? s.Source.UserHash })).ToList();
+
     private void Settle(SourceInfo info, Task<SourceResult> task)
     {
         lock (gate) info.Busy = false;
         var now = DateTime.UtcNow;
+        if (task.IsCompletedSuccessfully && (task.Result.Bytes > 0 || task.Result.Outcome == SourceOutcome.Queued))
+        {
+            info.LastGood = now;
+            RememberGoodSources();
+        }
         if (task.IsCanceled) { info.State = SourceState.Waiting; return; }
         if (task.Exception?.GetBaseException() is { } e)
         {

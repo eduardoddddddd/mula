@@ -21,6 +21,15 @@ public sealed record DownloadDetail(
 {
     public static DownloadDetail None { get; } = new(null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
 
+    // Solo las manda el motor propio de mula (etiquetas 0x2F2-0x2F7).
+    public ulong? PartsDone { get; init; }
+    public ulong? PartsTotal { get; init; }
+    public ulong? QueuedSources { get; init; }
+    public ulong? CorruptedBytes { get; init; }
+    public string? ErrorText { get; init; }
+    public string? Warning { get; init; }
+    public bool IsOwn => PartsTotal is not null;
+
     public string PriorityText => Priority switch
     {
         null => "No disponible",
@@ -65,7 +74,15 @@ public sealed record DownloadDetail(
             Num(tag, 0x318),
             Num(tag, 0x31d),
             aich is { Data.Length: 20 } ? Convert.ToHexString(aich.Data) : null,
-            Text(tag, 0x40e));
+            Text(tag, 0x40e))
+        {
+            PartsDone = Num(tag, 0x2F2),
+            PartsTotal = Num(tag, 0x2F3),
+            QueuedSources = Num(tag, 0x2F4),
+            CorruptedBytes = Num(tag, 0x2F5),
+            ErrorText = Text(tag, 0x2F6),
+            Warning = Text(tag, 0x2F7),
+        };
     }
 
     public static string FormatPriority(ulong raw)

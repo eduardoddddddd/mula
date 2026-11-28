@@ -7,7 +7,18 @@ sealed record Command(string Name, string Args, string Help, Func<string, Task> 
 sealed partial class App
 {
     private IReadOnlyList<Command>? commands;
-    private IReadOnlyList<Command> Commands => commands ??=
+    // Órdenes que solo tienen sentido con amuled (servidores eD2k, Kad que se enciende y apaga).
+    private static readonly HashSet<string> AmuleOnly = ["global", "conectar", "desconectar", "servidor", "quitar", "restaurar", "importar"];
+    private IReadOnlyList<Command> Commands => commands ??= engine.IsOwn
+        ? [.. AllCommands.Where(c => !AmuleOnly.Contains(c.Name)).Select(c => c.Name switch
+            {
+                "buscar" => c with { Help = "Buscar en Kad" },
+                "kad" => c with { Args = "<texto>", Help = "Buscar en Kad (lo mismo que /buscar)" },
+                "carpetas" => c with { Help = "Ver dónde se guardan las descargas" },
+                _ => c,
+            })]
+        : AllCommands;
+    private IReadOnlyList<Command> AllCommands =>
     [
         new("buscar", "<texto>", "Buscar en el servidor conectado", a => SearchAsync(a, "servidor"), false),
         new("global", "<texto>", "Búsqueda global en eD2k", a => SearchAsync(a, "global"), false),
@@ -93,8 +104,25 @@ sealed partial class App
         if (links.Length == 0) { Say("No veo ningún enlace ed2k://.", Tone.Warn); return; }
         await Run("Añadiendo…", async c =>
         {
-            foreach (var link in links) await c.AddLinkAsync(link, life.Token);
-            return links.Length == 1 ? "Enlace añadido a la cola." : $"{links.Length} enlaces añadidos a la cola.";
+            // El motor propio contesta con texto («Añadido.», «Ya estaba en la cola.», «Ya lo tienes: …»); amuled, no.
+            var replies = new List<string>();
+            foreach (var link in links)
+            {
+                var reply = await c.AddLinkAsync(link, life.Token);
+                string? text = null;
+                try { text = reply.Find(0)?.String; } catch (InvalidDataException) { }
+                replies.Add(string.IsNullOrWhiteSpace(text) ? "Añadido." : text.Trim());
+            }
+            int added = replies.Count(r => r.StartsWith("Añadido", StringComparison.Ordinal));
+            if (links.Length == 1)
+                Say(replies[0] == "Añadido." ? "Enlace añadido a la cola." : replies[0], added == 1 ? Tone.Ok : Tone.Warn);
+            else
+            {
+                var others = replies.Where(r => !r.StartsWith("Añadido", StringComparison.Ordinal)).GroupBy(r => r.StartsWith("Ya lo tienes") ? "ya los tienes" : r.TrimEnd('.').ToLowerInvariant())
+                    .Select(g => $"{g.Count()} {g.Key}");
+                Say(string.Join(" · ", new[] { $"{added} añadidos" }.Concat(others)) + ".", added == links.Length ? Tone.Ok : Tone.Warn);
+            }
+            return null;
         });
     }
 

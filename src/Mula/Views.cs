@@ -197,6 +197,7 @@ sealed partial class App
 
     private string Placeholder() => view switch
     {
+        View.Buscar when engine.IsOwn => "Escribe y Enter para buscar en Kad · Enter vacío descarga la fila",
         View.Buscar => "Escribe y Enter para buscar · /global · /kad · Enter vacío descarga la fila",
         View.Servidores => "Enter vacío conecta · /importar · /restaurar · /servidor ip:puerto",
         View.Compartidos => "/recargar relee las carpetas compartidas",
@@ -234,7 +235,7 @@ sealed partial class App
         {
             var lines = Enumerable.Range(0, height / 2 - 1).Select(_ => new Line()).ToList();
             lines.Add(new Line().Add("   El motor no está conectado.", Theme.Warn));
-            lines.Add(new Line().Add("   /motor iniciar lo arranca en segundo plano con tu perfil de aMule Modern.", Theme.Muted));
+            lines.Add(new Line().Add(engine.IsOwn ? "   /motor iniciar lo arranca en segundo plano." : "   /motor iniciar lo arranca en segundo plano con tu perfil de aMule Modern.", Theme.Muted));
             return lines;
         }
         int detail = height >= 16 && Count(view) > 0 ? 5 : 0;
@@ -351,13 +352,18 @@ sealed partial class App
         }
         output.Add(status);
         var queued = downloads.Select(d => d.Hash).ToHashSet();
+        bool Have(SearchResult r) => queued.Contains(r.Hash) || r.InLibrary;
+        // Motor propio: Kad no da fuentes completas; en su lugar, la duración (si la hay) y las marcas ✓ (ya lo tienes) y ⚠ (sospechoso).
+        Col<SearchResult> fourth = engine.IsOwn
+            ? new("Duración", 9, true, 1, r => r.Media?.Split(" · ")[0] is { } m && m.Contains(':') ? m : "", _ => Theme.Muted)
+            : new("Completas", 9, true, 1, r => r.CompleteSources.ToString(), _ => Theme.Muted);
         Table(output, w, height - 2, View.Buscar, results, r => r.Hash,
         [
-            new("Nombre", 0, false, 0, r => r.Name, r => queued.Contains(r.Hash) ? Theme.Ok : ""),
+            new("Nombre", 0, false, 0, r => r.Name, r => r.Warning is not null ? Theme.Warn : Have(r) ? Theme.Ok : ""),
             new("Tamaño", 9, true, 2, r => r.SizeText),
             new("Fuentes", 8, true, 3, r => r.Sources.ToString(), r => r.Sources >= 10 ? Theme.Ok : r.Sources >= 3 ? Theme.Plain : Theme.Muted),
-            new("Completas", 9, true, 1, r => r.CompleteSources.ToString(), _ => Theme.Muted),
-            new("", 2, false, 4, r => queued.Contains(r.Hash) ? "✓" : "", _ => Theme.Ok),
+            fourth,
+            new("", 2, false, 4, r => r.Warning is not null ? "⚠" : Have(r) ? "✓" : "", r => r.Warning is not null ? Theme.Warn : Theme.Ok),
         ], searches.Current is null ? "Escribe abajo lo que buscas y pulsa Enter." : searches.Current.Live && SearchActive ? "Esperando resultados…" : "Sin resultados.");
     }
 
@@ -383,7 +389,18 @@ sealed partial class App
         ], "Sin servidores. /restaurar recupera los de aMule Modern; /importar trae una lista.");
     }
 
-    private void SharedTable(List<Line> output, int w, int height) => Table(output, w, height, View.Compartidos, shared, s => s.Hash,
+    private void SharedTable(List<Line> output, int w, int height)
+    {
+        // Motor propio: una línea con la telemetría de subida (huecos, cola, hashes pendientes y puerto TCP).
+        if (engine.IsOwn && ownSummary is { } summary)
+        {
+            output.Add(new Line().Add(" " + TextWidth.Fit(summary, Math.Max(10, w - 2)).TrimEnd(), summary.Contains("LowID") ? Theme.Warn : Theme.Muted));
+            height--;
+        }
+        SharedRows(output, w, height);
+    }
+
+    private void SharedRows(List<Line> output, int w, int height) => Table(output, w, height, View.Compartidos, shared, s => s.Hash,
     [
         new("Nombre", 0, false, 0, s => s.Name),
         new("Tamaño", 9, true, 3, s => s.SizeText),
@@ -398,6 +415,22 @@ sealed partial class App
         if (index < 0) return [];
         switch (view)
         {
+            case View.Descargas when downloads[index].Detail.IsOwn:
+            {
+                // Motor propio: partes verificadas, fuentes, corruptos y el error real (no hay prioridad ni A4AF).
+                var d = downloads[index];
+                var x = d.Detail;
+                string link = x.Link is { Length: > 0 } l ? l : $"ed2k://|file|{d.Name}|{d.Size}|{d.Hash}|/";
+                string state = $"{d.StateText} · {d.ProgressText} de {d.SizeText} · {x.PartsDone}/{x.PartsTotal} partes verificadas · restante {d.EtaText}";
+                string sources = $"{d.Sources} vivas · {x.Transferring ?? 0} transfiriendo · {x.QueuedSources ?? 0} en cola" +
+                                 (x.CorruptedBytes is > 0 ? $" · {DownloadItem.FormatBytes(x.CorruptedBytes.Value)} corruptos descartados" : "");
+                var lines = new List<Line> { Field("Archivo", d.Name, Theme.Strong), Field("Estado", state, d.State is 4 or 5 ? Theme.Error : "") };
+                if (d.State is 4 or 5 && x.ErrorText is { } error) lines.Add(Field("Error", error, Theme.Error));
+                else if (x.Warning is { } warn) lines.Add(Field("Aviso", "⚠ " + warn, Theme.Warn));
+                else lines.Add(Field("Fuentes", sources));
+                lines.Add(Field("Enlace", link, Theme.Muted));
+                return lines;
+            }
             case View.Descargas:
             {
                 var d = downloads[index];
@@ -414,12 +447,16 @@ sealed partial class App
             {
                 var r = results[index];
                 bool queued = downloads.Any(d => d.Hash == r.Hash);
+                string data = engine.IsOwn
+                    ? $"{r.SizeText} · {r.Sources} fuentes{(r.Media is { } m ? " · " + m : "")}{(r.PublishText is { } p ? " · " + p : "")}"
+                    : $"{r.SizeText} · {r.Sources} fuentes · {r.CompleteSources} completas";
                 return
                 [
                     Field("Archivo", r.Name, Theme.Strong),
-                    Field("Datos", $"{r.SizeText} · {r.Sources} fuentes · {r.CompleteSources} completas"),
-                    Field("Hash", r.Hash, Theme.Muted),
-                    queued ? Field("Cola", "✓ Ya está en Descargas", Theme.Ok) : Field("", "Enter la añade a la cola · Espacio marca varias", Theme.Muted),
+                    Field("Datos", data),
+                    r.Warning is { } warn ? Field("Aviso", "⚠ " + warn, Theme.Warn) : Field("Hash", r.Hash, Theme.Muted),
+                    r.InLibrary ? Field("Biblioteca", "✓ Ya en biblioteca (está en Compartidos)", Theme.Ok)
+                        : queued ? Field("Cola", "✓ Ya está en Descargas", Theme.Ok) : Field("", "Enter la añade a la cola · Espacio marca varias", Theme.Muted),
                 ];
             }
             case View.Servidores:
@@ -485,7 +522,8 @@ sealed partial class App
         foreach (var c in Commands)
             lines.Add(new Line().Add("  ").Cell("/" + c.Name + (c.Args.Length > 0 ? " " + c.Args : ""), 34, Theme.Accent).Add(c.Help));
         lines.Add(new Line());
-        lines.Add(new Line().Add("  Sin barra: un ed2k:// se añade a la cola; cualquier otro texto busca en el servidor conectado.", Theme.Muted));
+        lines.Add(new Line().Add(engine.IsOwn ? "  Sin barra: un ed2k:// se añade a la cola; cualquier otro texto busca en Kad."
+            : "  Sin barra: un ed2k:// se añade a la cola; cualquier otro texto busca en el servidor conectado.", Theme.Muted));
         lines.Add(new Line().Add($"  Perfil: {engine.ProfilePath}", Theme.Muted));
         lines.Add(new Line().Add($"  Descargas: {engine.IncomingPath}   ·   Temporales: {engine.TempPath}", Theme.Muted));
         return lines;

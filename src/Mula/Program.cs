@@ -114,9 +114,15 @@ try
             var links = rest.Skip(1).Where(l => l.StartsWith("ed2k://", StringComparison.OrdinalIgnoreCase)).ToArray();
             if (links.Length == 0) { Console.Error.WriteLine("Uso: mula add \"ed2k://|file|…|/\""); return 2; }
             if (!await engine.TryConnectAsync()) { Console.Error.WriteLine("Motor parado. Arráncalo con: mula iniciar"); return 1; }
-            foreach (var link in links) await engine.Client!.AddLinkAsync(link);
-            Console.WriteLine($"{links.Length} enlace(s) añadido(s).");
-            return 0;
+            int added = 0;
+            foreach (var link in links)
+            {
+                var reply = await engine.Client!.AddLinkAsync(link);
+                string text = reply.Find(0)?.String ?? "Añadido.";
+                if (text.StartsWith("Añadido", StringComparison.Ordinal)) added++;
+                Console.WriteLine(links.Length > 1 ? $"{TextWidth.Clean(link)[..Math.Min(60, link.Length)]}…: {text}" : text);
+            }
+            return added == links.Length ? 0 : 3;
         }
         default:
             Console.Error.WriteLine($"Orden desconocida: {rest[0]}. Prueba mula --help");

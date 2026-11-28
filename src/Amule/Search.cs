@@ -2,13 +2,30 @@ namespace AmuleModern.Amule;
 
 public sealed record SearchResult(string Hash, string Name, ulong Size, ulong Sources, ulong CompleteSources)
 {
+    // Solo las manda el motor propio de mula.
+    /// <summary>Duración · bitrate · códec (etiquetas Media* de Kad).</summary>
+    public string? Media { get; init; }
+    /// <summary>PublishInfo de Kad: nombres distintos · publicadores · confianza.</summary>
+    public string? PublishText { get; init; }
+    /// <summary>Ya está en Compartidos.</summary>
+    public bool InLibrary { get; init; }
+    /// <summary>Por qué parece falso (vacío si no lo parece).</summary>
+    public string? Warning { get; init; }
+
     public string SizeText => DownloadItem.FormatBytes(Size);
     public static SearchResult FromTag(EcTag tag)
     {
         var hash = tag.Find(0x31e);
         if (hash is null || hash.Data.Length != 16) throw new InvalidDataException("Resultado sin hash válido.");
+        string? Text(ushort id) { try { return tag.Find(id)?.String; } catch (InvalidDataException) { return null; } }
         return new(Convert.ToHexString(hash.Data), tag.Find(0x301)?.String ?? "Sin nombre",
-            tag.Find(0x303)?.Number ?? 0, tag.Find(0x30a)?.Number ?? 0, tag.Find(0x30d)?.Number ?? 0);
+            tag.Find(0x303)?.Number ?? 0, tag.Find(0x30a)?.Number ?? 0, tag.Find(0x30d)?.Number ?? 0)
+        {
+            Media = Text(0x2F8),
+            PublishText = Text(0x2FB),
+            InLibrary = tag.Find(0x2FA)?.Number == 1,
+            Warning = Text(0x2F9),
+        };
     }
 }
 

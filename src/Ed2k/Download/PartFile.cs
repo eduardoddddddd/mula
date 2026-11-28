@@ -18,7 +18,7 @@ public sealed record PartCompletion(int Part, bool Verified);
 /// </summary>
 public sealed class PartFile : IAsyncDisposable, Share.IShareable
 {
-    private sealed record State(string Name, long Size, string Hash, string[]? PartHashes, string DoneParts, long[] DoneBlocks, long Corrupted);
+    private sealed record State(string Name, long Size, string Hash, string[]? PartHashes, string DoneParts, long[] DoneBlocks, long Corrupted, string[]? Sources = null);
 
     private readonly Lock gate = new();
     private readonly SemaphoreSlim io = new(1, 1);
@@ -34,6 +34,11 @@ public sealed class PartFile : IAsyncDisposable, Share.IShareable
     public string StatePath => DataPath + ".json";
     public int PartCount { get; }
     public long CorruptedBytes { get; private set; }
+    /// <summary>
+    /// Fuentes buenas recientes (hasta 30, como «ip:puerto|hash|cifrado»), guardadas con el estado para retomarlas al
+    /// reiniciar sin esperar a Kad. Las mantiene el gestor de descargas.
+    /// </summary>
+    public IReadOnlyList<string> SavedSources { get; set; } = [];
     /// <summary>Cuántas fuentes tienen cada parte (lo pone el gestor de descargas). Sin él, se elige al azar.</summary>
     public Func<int, int>? Availability { get; set; }
 
@@ -78,6 +83,7 @@ public sealed class PartFile : IAsyncDisposable, Share.IShareable
                 for (int i = 0; i < Math.Min(state.DoneParts.Length, file.PartCount); i++) file.partDone[i] |= state.DoneParts[i] == '1';
                 foreach (var b in state.DoneBlocks) file.doneBlocks.Add(b);
                 file.CorruptedBytes = state.Corrupted;
+                file.SavedSources = state.Sources ?? [];
             }
             if (stream.Length != link.Size) stream.SetLength(link.Size);
             return file;
@@ -298,10 +304,41 @@ public sealed class PartFile : IAsyncDisposable, Share.IShareable
         string target = Path.Combine(directory, Sanitize(Link.Name));
         for (int n = 1; File.Exists(target); n++)
             target = Path.Combine(directory, $"{Path.GetFileNameWithoutExtension(Sanitize(Link.Name))} ({n}){Path.GetExtension(Link.Name)}");
-        File.Move(DataPath, target);
+        MoveFile(DataPath, target);
         File.Delete(StatePath);
         return target;
     }
+
+    /// <summary>
+    /// Mueve el archivo terminado. En el mismo volumen, un renombrado. Entre volúmenes (C: → E:, o un recurso de red)
+    /// File.Move de Windows falla: se copia a «destino.tmp», se renombra y se borra el original. Si la copia falla
+    /// (por ejemplo, disco lleno), el original queda intacto y se borra el .tmp.
+    /// </summary>
+    public static void MoveFile(string source, string target, bool forceCopy = false)
+    {
+        string? from = Path.GetPathRoot(Path.GetFullPath(source)), to = Path.GetPathRoot(Path.GetFullPath(target));
+        if (!forceCopy && string.Equals(from, to, StringComparison.OrdinalIgnoreCase))
+        {
+            File.Move(source, target);
+            return;
+        }
+        string temp = target + ".tmp";
+        try
+        {
+            File.Copy(source, temp, overwrite: true);
+            File.Move(temp, target);
+        }
+        catch
+        {
+            try { File.Delete(temp); } catch (IOException) { }
+            throw;
+        }
+        File.Delete(source);
+    }
+
+    /// <summary>ERROR_DISK_FULL (112) o ERROR_HANDLE_DISK_FULL (39), también en ENOSPC de Linux (HResult 28).</summary>
+    public static bool IsDiskFull(Exception e) =>
+        e is IOException io && (io.HResult & 0xFFFF) is 112 or 39 || e is IOException { HResult: 28 };
 
     public void Save()
     {
@@ -311,7 +348,7 @@ public sealed class PartFile : IAsyncDisposable, Share.IShareable
     private void SaveLocked()
     {
         var state = new State(Link.Name, Link.Size, Link.HashHex, partHashes?.Select(Convert.ToHexString).ToArray(),
-            new string(partDone.Select(x => x ? '1' : '0').ToArray()), doneBlocks.Order().ToArray(), CorruptedBytes);
+            new string(partDone.Select(x => x ? '1' : '0').ToArray()), doneBlocks.Order().ToArray(), CorruptedBytes, SavedSources.Take(30).ToArray());
         string temp = StatePath + ".tmp";
         File.WriteAllText(temp, JsonSerializer.Serialize(state));
         File.Move(temp, StatePath, overwrite: true);

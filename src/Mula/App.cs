@@ -27,6 +27,8 @@ sealed partial class App(Engine engine, bool autoStart)
     private string lastKind = engine.IsOwn ? "kad" : "servidor";
     private IReadOnlyList<ServerItem> servers = [];
     private IReadOnlyList<SharedFile> shared = [];
+    /// <summary>Resumen de subida del motor propio (etiqueta 0x2F0): compartidos, subidas, cola, hashes y puerto TCP.</summary>
+    private string? ownSummary;
     private string[] log = [];
     private NetworkState? network;
     private BandwidthLimits? limits;
@@ -186,9 +188,11 @@ sealed partial class App(Engine engine, bool autoStart)
             speedDown = stats.Find(0x201)?.Number ?? 0;
             speedUp = stats.Find(0x200)?.Number ?? 0;
             if (stats.Find(5) is { } net) network = NetworkState.FromTag(net);
+            try { ownSummary = stats.Find(0x2F0)?.String; } catch (InvalidDataException) { ownSummary = null; }
             downloads = Smooth(await client.GetDownloadsAsync(life.Token));
             bool serversDue = DateTime.UtcNow - lastServers > TimeSpan.FromSeconds(15);
-            if (view == View.Servidores || serversDue)
+            // El motor propio no tiene servidores eD2k: no se preguntan.
+            if (!engine.IsOwn && (view == View.Servidores || serversDue))
             {
                 servers = Sort(await client.GetServersAsync(life.Token));
                 lastServers = DateTime.UtcNow;

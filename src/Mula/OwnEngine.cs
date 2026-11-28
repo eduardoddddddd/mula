@@ -25,9 +25,12 @@ sealed class OwnEngine : IAsyncDisposable
 
     private sealed class Item(Ed2kFileLink link, uint ecId)
     {
-        public readonly Ed2kFileLink Link = link;
+        /// <summary>Se sustituye al añadir el mismo enlace con fuentes nuevas (así se guardan en descargas.json).</summary>
+        public Ed2kFileLink Link = link;
         public readonly uint EcId = ecId;
         public bool Paused;
+        /// <summary>Falta de espacio al reservar, escribir o mover: estado EC 5 («Sin espacio»).</summary>
+        public bool NoSpace;
         public string? FinalPath;
         public string? Error;
         public PartFile? File;
@@ -329,7 +332,15 @@ sealed class OwnEngine : IAsyncDisposable
                 items[item.Link.HashHex] = item;
                 if (!item.Complete) await OpenAsync(item);
             }
-            catch (Exception e) when (e is FormatException or IOException or InvalidDataException) { Log($"No pude recuperar {s.Link}: {e.Message}"); }
+            catch (Exception e) when (e is FormatException or IOException or InvalidDataException)
+            {
+                Log($"No pude recuperar {s.Link}: {e.Message}");
+                if (PartFile.IsDiskFull(e) && items.Values.FirstOrDefault(i => i.Link.ToString() == s.Link) is { } failed)
+                {
+                    failed.NoSpace = true;
+                    failed.Error = "Sin espacio en disco para reservar el archivo.";
+                }
+            }
         }
         Log($"Cola recuperada: {items.Count} descargas");
     }
@@ -350,11 +361,26 @@ sealed class OwnEngine : IAsyncDisposable
     private async Task<string> AddAsync(string text)
     {
         if (Ed2kLink.Parse(text) is not Ed2kFileLink link) throw new FormatException("Solo se pueden añadir enlaces de archivo.");
-        if (items.ContainsKey(link.HashHex)) return "Ya estaba en la cola.";
+        if (items.TryGetValue(link.HashHex, out var existing))
+        {
+            // Mismo archivo con fuentes nuevas en el enlace: se suman a la descarga y al enlace guardado.
+            var known = existing.Link.Sources ?? [];
+            var fresh = (link.Sources ?? []).Where(s => !known.Contains(s)).ToList();
+            if (fresh.Count == 0 || existing.Complete) return "Ya estaba en la cola.";
+            existing.Link = existing.Link with { Sources = [.. known, .. fresh] };
+            foreach (var s in fresh) existing.Manager?.AddSource(new Mula.Ed2k.Tcp.Ed2kSource(s), "enlace");
+            await SaveListAsync();
+            return $"Ya estaba en la cola; {fresh.Count} fuente(s) nueva(s) del enlace.";
+        }
         if (library.Get(link.Hash) is { IsComplete: true } have) return $"Ya lo tienes: {have.LocalPath}";
         var item = new Item(link, nextEcId++);
         items[link.HashHex] = item;
-        await OpenAsync(item);
+        try { await OpenAsync(item); }
+        catch (IOException e) when (PartFile.IsDiskFull(e))
+        {
+            items.TryRemove(link.HashHex, out _);
+            throw new IOException($"Sin espacio en disco para reservar {link.Name} ({link.Size / 1048576.0:0} MB).", e);
+        }
         await SaveListAsync();
         Log($"Añadido: {link.Name}");
         return "Añadido.";
@@ -369,14 +395,21 @@ sealed class OwnEngine : IAsyncDisposable
 
     private void Start(Item item)
     {
-        if (item.File is null || item.Task is { IsCompleted: false } || item.Complete) return;
+        if (item.Task is { IsCompleted: false } || item.Complete) return;
         item.Cts = CancellationTokenSource.CreateLinkedTokenSource(life.Token);
         var cts = item.Cts;
-        var file = item.File;
         item.Task = Task.Run(async () =>
         {
+            PartFile? file = item.File;
+            bool finishing = false;
             try
             {
+                // Sin PartFile (falló la reserva o el movimiento final, p. ej. por disco lleno): se reabre desde su estado.
+                if (file is null)
+                {
+                    file = item.File = await PartFile.OpenAsync(item.Link, profile.TempDir);
+                    library.Add(file);
+                }
                 // Kad tarda unos segundos en arrancar y el gestor lo necesita para buscar fuentes.
                 for (int i = 0; i < 120 && kad is null; i++) await Task.Delay(500, cts.Token);
                 var manager = new Ed2kDownload(file, userHash, kad)
@@ -388,9 +421,11 @@ sealed class OwnEngine : IAsyncDisposable
                     OnPeerData = (peer, n) => credits.AddDownloaded(peer, n),
                     Log = m => { if (m.Contains("CORRUPTA") || m.StartsWith("Kad:") || m.StartsWith("Intercambio")) Log($"{item.Link.Name}: {m}"); },
                 };
+                foreach (var s in item.Link.Sources ?? []) manager.AddSource(new Mula.Ed2k.Tcp.Ed2kSource(s), "enlace");
                 item.Manager = manager;
                 if (!await manager.RunAsync(cts.Token)) return;
                 var hashes = file.PartHashes;
+                finishing = true;
                 item.FinalPath = await file.FinishAsync(profile.IncomingDir, cts.Token);
                 library.Remove(file);
                 await file.DisposeAsync();
@@ -402,8 +437,16 @@ sealed class OwnEngine : IAsyncDisposable
             catch (OperationCanceledException) { }
             catch (Exception e)
             {
-                item.Error = e.Message;
-                Log($"{item.Link.Name}: {e.Message}");
+                if (finishing && file is not null)
+                {
+                    // FinishAsync ya cerró el .part: al reanudar se vuelve a abrir (el .part.json sigue ahí).
+                    library.Remove(file);
+                    try { await file.DisposeAsync(); } catch (Exception) { }
+                    item.File = null;
+                }
+                item.NoSpace = PartFile.IsDiskFull(e);
+                item.Error = item.NoSpace ? $"Sin espacio en disco ({e.Message})" : e.Message;
+                Log($"{item.Link.Name}: {item.Error}");
             }
         });
     }
@@ -424,6 +467,7 @@ sealed class OwnEngine : IAsyncDisposable
             if (item.Complete) continue;
             item.Paused = paused;
             item.Error = null;
+            item.NoSpace = false;
             if (paused) await StopAsync(item);
             else Start(item);
         }
@@ -539,8 +583,7 @@ sealed class OwnEngine : IAsyncDisposable
             }
             case 0x27: searchCts?.Cancel(); return Ok();
             case 0x28:
-                return new(0x28, results.Values.Select(r => new EcTag(0x700, 9, r.Hash,
-                    new EcTag(0x31e, 9, r.Hash), EcTag.Text(0x301, r.Name), EcTag.Integer(0x303, r.Size), EcTag.Integer(0x30a, r.Sources), EcTag.Integer(0x30d, 0))).ToArray());
+                return new(0x28, results.Values.Select(ResultTag).ToArray());
             case 0x2a:
             {
                 string hash = Convert.ToHexString(request.Tags.FirstOrDefault()?.Data ?? []);
@@ -601,7 +644,7 @@ sealed class OwnEngine : IAsyncDisposable
     {
         var status = i.Manager?.Status();
         long done = i.Complete ? i.Link.Size : i.File?.BytesDone ?? 0;
-        byte state = i.Complete ? (byte)9 : i.Paused ? (byte)7 : i.Error is not null ? (byte)4 : (byte)0;
+        byte state = i.Complete ? (byte)9 : i.Paused ? (byte)7 : i.NoSpace ? (byte)5 : i.Error is not null ? (byte)4 : (byte)0;
         ulong speed = i.Paused || i.Complete ? 0 : (ulong)(status?.Speed ?? 0);
         return EcTag.Integer(0x300, i.EcId, 4) with
         {
@@ -616,8 +659,42 @@ sealed class OwnEngine : IAsyncDisposable
                 EcTag.Integer(0x30d, (ulong)(status?.Downloading ?? 0)),
                 EcTag.Integer(0x308, state),
                 EcTag.Text(0x30e, i.Link.ToString()),
+                // Propias del motor de mula (amuled no las tiene): partes verificadas, fuentes en cola, bytes corruptos y error.
+                EcTag.Integer(0x2F2, (ulong)(i.Complete ? PartsOf(i.Link) : i.File?.DoneParts ?? 0)),
+                EcTag.Integer(0x2F3, (ulong)PartsOf(i.Link)),
+                EcTag.Integer(0x2F4, (ulong)(status?.Queued ?? 0)),
+                EcTag.Integer(0x2F5, (ulong)(status?.Corrupted ?? 0)),
+                .. i.Error is { } error ? [EcTag.Text(0x2F6, error)] : Array.Empty<EcTag>(),
             ]
         };
+    }
+
+    /// <summary>Partes con datos (las que se ven en la ficha): un archivo de PARTSIZE exacto tiene una.</summary>
+    private static int PartsOf(Ed2kFileLink link) => Math.Max(1, Mula.Ed2k.Tcp.Ed2kSourceSession.DataParts(link.Size));
+
+    /// <summary>
+    /// Un resultado de búsqueda. Además de lo de amuled: si ya está en Compartidos (0x2FA), duración · bitrate · códec de las
+    /// etiquetas Media* de Kad (0x2F8) y PublishInfo, que en Kad es «nombres distintos · publicadores · confianza» (0x2FB);
+    /// Kad no da el número de fuentes completas.
+    /// </summary>
+    private EcTag ResultTag(KadFileResult r)
+    {
+        var tags = new List<EcTag> { new EcTag(0x31e, 9, r.Hash), EcTag.Text(0x301, r.Name), EcTag.Integer(0x303, r.Size), EcTag.Integer(0x30a, r.Sources), EcTag.Integer(0x30d, 0) };
+        if (library.Get(r.Hash) is { IsComplete: true }) tags.Add(EcTag.Integer(0x2FA, 1));
+        if (MediaText(r) is { } media) tags.Add(EcTag.Text(0x2F8, media));
+        if (r.PublishInfo != 0)
+            tags.Add(EcTag.Text(0x2FB, $"{r.PublishInfo >> 24} nombres · {(r.PublishInfo >> 16) & 0xFF} publicadores · confianza {(r.PublishInfo & 0xFFFF) / 100.0:0.00}"));
+        return new EcTag(0x700, 9, r.Hash, [.. tags]);
+    }
+
+    private static string? MediaText(KadFileResult r)
+    {
+        ulong N(string name) => r.Tags.FirstOrDefault(t => t.Name == name)?.Int ?? 0;
+        var parts = new List<string>();
+        if (N(KadTagId.MediaLength) is var secs and > 0) parts.Add(TimeSpan.FromSeconds(secs).ToString(secs >= 3600 ? @"h\:mm\:ss" : @"m\:ss"));
+        if (N(KadTagId.MediaBitrate) is var kbps and > 0) parts.Add($"{kbps} kbps");
+        if (r.Tags.FirstOrDefault(t => t.Name == KadTagId.MediaCodec)?.Text is { Length: > 0 } codec) parts.Add(codec);
+        return parts.Count > 0 ? string.Join(" · ", parts) : null;
     }
 
     private readonly SemaphoreSlim searchGate = new(1, 1);
@@ -629,6 +706,8 @@ sealed class OwnEngine : IAsyncDisposable
     /// </summary>
     private async Task StartSearchAsync(string query)
     {
+        // Validar antes de lanzar nada: sin palabras de 3 bytes no hay búsqueda Kad posible, y la interfaz debe saberlo ya.
+        if (KadKeyword.Words(query).Count == 0) throw new ArgumentException("La búsqueda necesita al menos una palabra de 3 letras o más.");
         if (kad is null) throw new InvalidOperationException("Kad aún está arrancando; prueba en unos segundos.");
         await searchGate.WaitAsync(life.Token);
         try
