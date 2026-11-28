@@ -35,12 +35,22 @@ public sealed class UploadClient(byte[] userHash)
     public long SessionBytes { get; internal set; }
     public long TotalBytes { get; internal set; }
     public int FailedGrants { get; internal set; }
+    /// <summary>Bytes que la compresión le ha ahorrado a este cliente.</summary>
+    public long CompressionSaved { get; internal set; }
+    internal readonly ConcurrentQueue<(DateTime At, int Bytes)> Recent = new();
     internal Ed2kConnection? Connection;
     internal bool Queued;
     public bool Reachable => !LowId && Port != 0 && Address is not null;
 }
 
-public sealed record UploadSnapshot(string Peer, string File, UploadState State, long SessionBytes, long TotalBytes, TimeSpan Waiting, double Score);
+public sealed record UploadSnapshot(string Peer, string File, UploadState State, long SessionBytes, long TotalBytes, TimeSpan Waiting, double Score)
+{
+    public double Modifier { get; init; } = 1;
+    public double Speed { get; init; }
+    public long CompressionSaved { get; init; }
+    /// <summary>Lo subido en este hueco respecto al límite de sesión (0-1).</summary>
+    public double SlotProgress { get; init; }
+}
 
 /// <summary>
 /// Parte servidora de eD2k (fase 6): acepta conexiones, contesta a HELLO, REQUESTFILENAME, SETREQFILEID, HASHSETREQUEST y
@@ -117,8 +127,20 @@ public sealed class Ed2kUploadServer : IAsyncDisposable
     {
         var now = DateTime.UtcNow;
         return clients.Values.Where(c => c.Queued || c.State != UploadState.Waiting)
-            .Select(c => new UploadSnapshot(c.Peer, c.File?.Link.Name ?? "", c.State, c.SessionBytes, c.TotalBytes, now - c.WaitingSince, Score(c, now)))
+            .Select(c => new UploadSnapshot(c.Peer, c.File?.Link.Name ?? "", c.State, c.SessionBytes, c.TotalBytes, now - c.WaitingSince, Score(c, now))
+            {
+                Modifier = credits.Modifier(c.UserHash),
+                Speed = SpeedOf(c, now),
+                CompressionSaved = c.CompressionSaved,
+                SlotProgress = c.State == UploadState.Uploading ? Math.Min(1, c.SessionBytes / (double)SessionLimit) : 0,
+            })
             .OrderBy(s => s.State == UploadState.Uploading ? 0 : 1).ThenByDescending(s => s.Score).ToList();
+    }
+
+    private static double SpeedOf(UploadClient c, DateTime now)
+    {
+        while (c.Recent.TryPeek(out var r) && now - r.At > TimeSpan.FromSeconds(10)) c.Recent.TryDequeue(out _);
+        return c.Recent.Sum(r => (double)r.Bytes) / 10;
     }
 
     private double Score(UploadClient c, DateTime now) => Math.Max(1, (now - c.WaitingSince).TotalSeconds) * credits.Modifier(c.UserHash);
@@ -477,6 +499,7 @@ public sealed class Ed2kUploadServer : IAsyncDisposable
             {
                 // OP_COMPRESSEDPART: inicio del bloque, tamaño comprimido total y el flujo zlib en trozos de 10 KiB.
                 Interlocked.Add(ref CompressionSaved, block.Length - packed.Length);
+                client.CompressionSaved += block.Length - packed.Length;
                 for (int at = 0; at < packed.Length; at += 10240)
                 {
                     int n = Math.Min(10240, packed.Length - at);
@@ -512,6 +535,7 @@ public sealed class Ed2kUploadServer : IAsyncDisposable
         void Count(int n)
         {
             recent.Enqueue((DateTime.UtcNow, n));
+            client.Recent.Enqueue((DateTime.UtcNow, n));
             client.SessionBytes += n;
             client.TotalBytes += n;
             Interlocked.Add(ref TotalUploaded, n);

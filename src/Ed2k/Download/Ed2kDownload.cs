@@ -29,6 +29,22 @@ public sealed class SourceInfo(Ed2kSource source)
     internal bool Busy;
     /// <summary>Última vez que nos dio datos o nos tuvo en cola (para guardarla con el estado).</summary>
     public DateTime LastGood { get; internal set; }
+
+    // Para el inspector.
+    public bool Obfuscated { get; internal set; }
+    public bool Compressed { get; internal set; }
+    public uint? PreviousRank { get; internal set; }
+    public long? CurrentBlock { get; internal set; }
+    internal readonly ConcurrentQueue<(DateTime At, int Bytes)> Recent = new();
+    public double Speed
+    {
+        get
+        {
+            var now = DateTime.UtcNow;
+            while (Recent.TryPeek(out var r) && now - r.At > TimeSpan.FromSeconds(10)) Recent.TryDequeue(out _);
+            return Recent.Sum(r => (double)r.Bytes) / 10;
+        }
+    }
 }
 
 public sealed record DownloadStatus(long Done, long Size, int PartsDone, int Parts, double Speed, long Corrupted,
@@ -106,11 +122,28 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
         return info.Source == source;
     }
 
+    private long received;
+    private DateTime? runningSince;
+    private TimeSpan runTime;
+
+    /// <summary>Mayor velocidad vista (media de 10 s).</summary>
+    public double PeakSpeed { get; private set; }
+    /// <summary>Media desde que arrancó esta descarga en el motor (bytes recibidos / tiempo en marcha).</summary>
+    public double AverageSpeed
+    {
+        get
+        {
+            var time = runTime + (runningSince is { } since ? DateTime.UtcNow - since : TimeSpan.Zero);
+            return time.TotalSeconds < 1 ? 0 : Interlocked.Read(ref received) / time.TotalSeconds;
+        }
+    }
+
     public DownloadStatus Status()
     {
         var now = DateTime.UtcNow;
         while (recent.TryPeek(out var r) && now - r.At > TimeSpan.FromSeconds(10)) recent.TryDequeue(out _);
         double speed = recent.Sum(r => (double)r.Bytes) / 10;
+        if (speed > PeakSpeed) PeakSpeed = speed;
         var all = sources.Values.ToList();
         return new DownloadStatus(file.BytesDone, file.Link.Size, file.DoneParts, file.PartCount, speed, file.CorruptedBytes,
             all.Count, all.Count(s => s.State == SourceState.Downloading), all.Count(s => s.State == SourceState.Queued),
@@ -132,6 +165,7 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
             accepting = true;
             acceptToken = sessions.Token;
         }
+        runningSince = DateTime.UtcNow;
         try
         {
             while (!file.IsComplete)
@@ -181,6 +215,7 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
             lock (gate)
                 foreach (var info in running.Values) { info.Busy = false; if (info.State is SourceState.Connecting or SourceState.Downloading) info.State = SourceState.Waiting; }
             RememberGoodSources(); // también al pausar o reiniciar: las sesiones cortadas no pasan por Settle
+            if (runningSince is { } since) { runTime += DateTime.UtcNow - since; runningSince = null; }
             file.Save();
         }
     }
@@ -194,6 +229,10 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
 
     private int[]? availability;
     private DateTime availabilityAt;
+
+    /// <summary>Copia de la disponibilidad por parte, para el inspector.</summary>
+    /// <remarks>Vacía si ninguna fuente nos ha dicho aún qué partes tiene (no es lo mismo «nadie la tiene» que «no lo sabemos»).</remarks>
+    public int[] Availability() => sources.Values.Any(s => s.LastAvailable is not null) ? [.. Enumerable.Range(0, file.PartCount).Select(PartAvailability)] : [];
 
     /// <summary>Cuántas fuentes vivas tienen cada parte, según su último FILESTATUS (se recalcula cada 2 s).</summary>
     private int PartAvailability(int part)
@@ -238,10 +277,15 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
         Limiter = Limiter,
         OnHello = h => info.PeerHash = h.UserHash,
         OnName = name => reportedNames[info.Source.Key] = name,
+        OnTransport = obfuscated => info.Obfuscated = obfuscated,
+        OnCompressed = () => info.Compressed = true,
+        OnBlock = start => info.CurrentBlock = start,
         OnStatus = a => info.LastAvailable = a,
         OnData = n =>
         {
             recent.Enqueue((DateTime.UtcNow, n));
+            info.Recent.Enqueue((DateTime.UtcNow, n));
+            Interlocked.Add(ref received, n);
             info.Bytes += n;
             info.LastGood = DateTime.UtcNow;
             if (info.State != SourceState.Downloading) info.State = SourceState.Downloading;
@@ -338,6 +382,7 @@ public sealed class Ed2kDownload(PartFile file, byte[] userHash, KadNode? kad = 
         {
             case SourceOutcome.Queued:
                 info.State = SourceState.Queued;
+                if (info.QueueRank is { } before && r.QueueRank is not null) info.PreviousRank = before;
                 info.QueueRank = r.QueueRank;
                 // Si nos ha dado datos y nos ha devuelto a la cola (fin de su hueco), se vuelve a pedir pronto.
                 info.NextTry = now + (r.Bytes > 0 ? TimeSpan.FromSeconds(Math.Min(30, Reask.TotalSeconds)) : Reask);

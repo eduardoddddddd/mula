@@ -42,6 +42,10 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
     /// <summary>Pedirle sus fuentes (OP_REQUESTSOURCES) si lo soporta. La respuesta llega por <see cref="OnSources"/>.</summary>
     public bool AskForSources { get; init; }
     public Action<IReadOnlyList<Ed2kSource>>? OnSources { get; init; }
+    /// <summary>Para el inspector: si la conexión va ofuscada, si llegan bloques comprimidos y qué bloque se está pidiendo.</summary>
+    public Action<bool>? OnTransport { get; init; }
+    public Action? OnCompressed { get; init; }
+    public Action<long?>? OnBlock { get; init; }
     /// <summary>Nombre con el que la fuente comparte el archivo (OP_REQFILENAMEANSWER), para detectar falsos.</summary>
     public Action<string>? OnName { get; init; }
 
@@ -60,6 +64,7 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
 
         await using var conn = await Ed2kConnection.ConnectAsync(source.EndPoint, source.CanObfuscate ? source.UserHash : null, ConnectTimeout, token);
         conn.ReceiveLimiter = Limiter;
+        OnTransport?.Invoke(conn.Obfuscated);
 
         await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.Hello, Ed2kHello.Mine(userHash, nick, MyTcpPort).Encode(isHello: true), token);
         var peer = Ed2kHello.Parse((await WaitForAsync(conn, p => !p.IsEmule && p.Opcode == Ed2kOp.HelloAnswer, ReplyTimeout, token))!.Payload, isHello: false);
@@ -139,6 +144,7 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
     public async Task<SourceResult> RunGrantedAsync(Ed2kConnection conn, Ed2kHello peer, bool[] available, CancellationToken token = default)
     {
         conn.ReceiveLimiter = Limiter;
+        OnTransport?.Invoke(conn.Obfuscated);
         OnHello?.Invoke(peer);
         string who = Who(peer);
         if (file.NeedsHashSet) return new(SourceOutcome.Failed, "nos dio hueco, pero aún no tenemos el hashset", who);
@@ -185,6 +191,7 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
                 if (inFlight.Count == 0)
                     return Result(file.IsComplete ? SourceOutcome.FileComplete : SourceOutcome.NothingNeeded, "no quedan bloques que pedirle", rank, bytes, ok, bad);
                 if (added) await RequestAsync(conn, link.Hash, inFlight, token);
+                OnBlock?.Invoke(inFlight[0].Range.Start);
 
                 var p = (await WaitForAsync(conn, p => p.IsEmule ? p.Opcode is Ed2kOp.SendingPartI64 or Ed2kOp.CompressedPart or Ed2kOp.CompressedPartI64
                                                                  : p.Opcode is Ed2kOp.SendingPart or Ed2kOp.OutOfPartReqs or Ed2kOp.CancelTransfer, ReplyTimeout, token))!;
@@ -214,6 +221,7 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
         }
         finally
         {
+            OnBlock?.Invoke(null);
             foreach (var b in inFlight) file.Release(b.Range);
             if (!cut) try { await conn.SendAsync(Ed2kOp.EdonkeyProt, Ed2kOp.CancelTransfer, [], CancellationToken.None); } catch (IOException) { } catch (ObjectDisposedException) { }
         }
@@ -244,6 +252,7 @@ public sealed class Ed2kSourceSession(byte[] userHash, PartFile file, Ed2kSource
         var chunk = p.Payload.AsMemory(at + 4);
         var block = inFlight.FirstOrDefault(b => b.Range.Start == start);
         if (block is null) return null;
+        if (block.Packed is null) OnCompressed?.Invoke();
         block.Packed ??= new MemoryStream();
         block.PackedSize = packedSize;
         block.Packed.Write(chunk.Span);

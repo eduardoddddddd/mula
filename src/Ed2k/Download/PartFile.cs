@@ -221,6 +221,24 @@ public sealed class PartFile : IAsyncDisposable, Share.IShareable
         return null;
     }
 
+    /// <summary>Estado de cada parte para el inspector: 0 falta, 1 escrita a medias, 2 con bloques en vuelo, 3 verificada.</summary>
+    public byte[] PartMap()
+    {
+        lock (gate)
+        {
+            var map = new byte[PartCount];
+            for (int i = 0; i < PartCount; i++)
+            {
+                if (partDone[i]) { map[i] = 3; continue; }
+                var blocks = BlocksOf(i).ToList();
+                map[i] = blocks.Any(b => reserved.ContainsKey(b.Start)) ? (byte)2 : blocks.Any(b => doneBlocks.Contains(b.Start)) ? (byte)1 : (byte)0;
+            }
+            return map;
+        }
+    }
+
+    public int InFlightBlocks { get { lock (gate) return reserved.Count; } }
+
     /// <summary>Bytes seguidos ya escritos (verificados o no) a partir de <paramref name="offset"/>.</summary>
     public long AvailableFrom(long offset)
     {

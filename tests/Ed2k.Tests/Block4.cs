@@ -49,6 +49,29 @@ static class Block4
         try { PostProcess.ExtractAudioZip(evil, audioDir); } catch (InvalidDataException) { blocked = true; }
         check(blocked && !File.Exists(Path.Combine(root, "fuera.mp3")), "zip-slip: una ruta que se sale de la carpeta se rechaza");
 
+        // Mapa de partes del inspector: verificada, en vuelo, a medias y sin nada.
+        {
+            var data = new byte[3 * Ed2kHash.PartSize + 1000];
+            new Random(3).NextBytes(data);
+            var set = Ed2kHash.Compute(data);
+            var pf = await Mula.Ed2k.Download.PartFile.OpenAsync(new Ed2kFileLink("mapa.bin", data.Length, set.FileHash), Path.Combine(root, "mapa"));
+            pf.TrySetHashSet(set.PartHashes);
+            foreach (var b in Enumerable.Range(0, (int)Math.Ceiling(Ed2kHash.PartSize / (double)Mula.Ed2k.Tcp.Ed2kOp.BlockSize)))
+            {
+                long start = b * (long)Mula.Ed2k.Tcp.Ed2kOp.BlockSize, end = Math.Min(start + Mula.Ed2k.Tcp.Ed2kOp.BlockSize, Ed2kHash.PartSize);
+                await pf.WriteAsync(start, data.AsMemory((int)start, (int)(end - start)));
+                await pf.CompleteBlockAsync(new Mula.Ed2k.Download.BlockRange(start, end));
+            }
+            var partial = new Mula.Ed2k.Download.BlockRange(Ed2kHash.PartSize, Ed2kHash.PartSize + Mula.Ed2k.Tcp.Ed2kOp.BlockSize);
+            await pf.WriteAsync(partial.Start, data.AsMemory((int)partial.Start, (int)partial.Length));
+            await pf.CompleteBlockAsync(partial);
+            pf.Sequential = true;
+            var flying = pf.Reserve([false, false, true, false])!;
+            check(new string(pf.PartMap().Select(x => "-PFV"[x]).ToArray()) == "VPF-" && pf.InFlightBlocks == 1 && flying.Part == 2,
+                $"inspector: mapa de partes V/P/F/- ({new string(pf.PartMap().Select(x => "-PFV"[x]).ToArray())})");
+            await pf.DisposeAsync();
+        }
+
         // Búsqueda Kad: termina en cuanto contestan los nodos consultados, sin agotar la ventana.
         var rng = new Random(77);
         UInt128 Id() { var b = new byte[16]; rng.NextBytes(b); return KadIo.FromHash(b); }

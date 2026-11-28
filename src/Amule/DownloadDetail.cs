@@ -29,6 +29,9 @@ public sealed record DownloadDetail(
     public string? ErrorText { get; init; }
     public string? Warning { get; init; }
     public string? PreviewUrl { get; init; }
+    public ulong? InFlightBlocks { get; init; }
+    public ulong? FreeBytes { get; init; }
+    public ulong? UploadedBytes { get; init; }
     public bool Sequential { get; init; }
     public bool IsOwn => PartsTotal is not null;
 
@@ -85,6 +88,9 @@ public sealed record DownloadDetail(
             ErrorText = Text(tag, 0x2F6),
             Warning = Text(tag, 0x2F7),
             PreviewUrl = Text(tag, 0x2FD),
+            InFlightBlocks = Num(tag, 0x2E7),
+            FreeBytes = Num(tag, 0x2E8),
+            UploadedBytes = Num(tag, 0x2E9),
             Sequential = Num(tag, 0x2FE) == 1,
         };
     }

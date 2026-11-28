@@ -43,6 +43,7 @@ sealed partial class App
     private void Move(int delta)
     {
         if (view == View.Ayuda) { helpScroll = Math.Max(0, helpScroll + delta); return; }
+        if (view is View.Inspector or View.Red) { inspectScroll = Math.Max(0, inspectScroll + delta); return; }
         if (view == View.Registro) { logScroll = Math.Clamp(logScroll - delta, 0, Math.Max(0, log.Length - 1)); return; }
         int count = Count(view);
         if (count == 0) return;
@@ -209,9 +210,11 @@ sealed partial class App
     {
         string hints = view switch
         {
-            View.Descargas => "Tab vista · ↑↓ mover · Espacio marca · Enter pausa/reanuda · Supr cancela · Alt+V vista previa · Alt+Y copia",
+            View.Descargas => "Tab vista · ↑↓ · Enter pausa/reanuda · Supr cancela · Alt+I inspector · Alt+V vista previa · Alt+Y copia",
             View.Buscar => "Tab vista · ↑↓ · Enter descarga · Ctrl+←→ pestañas · /filtrar · Alt+S ordena · Alt+Y copia",
-            View.Compartidos => "Tab vista · ↑↓ mover · /filtrar · Alt+S ordena · Alt+Y copia el enlace",
+            View.Compartidos => "Tab vista · ↑↓ mover · /filtrar · Alt+S ordena · Alt+Y copia el enlace · Alt+I red",
+            View.Inspector => "1 mapa y archivo · 2 fuentes · ↑↓ desplaza · Esc vuelve a Descargas",
+            View.Red => "Tab vista · ↑↓ desplaza · se actualiza cada segundo",
             View.Servidores => "Tab vista · ↑↓ mover · Enter conecta · Supr quita",
             _ => "Tab vista · ↑↓ mover · / comandos"
         };
@@ -232,6 +235,8 @@ sealed partial class App
             return page;
         }
         if (view == View.Registro) return LogBody(w, height);
+        if (view == View.Inspector) return InspectorBody(w, height);
+        if (view == View.Red) return NetBody(w, height);
         if (engine.Client is null)
         {
             var lines = Enumerable.Range(0, height / 2 - 1).Select(_ => new Line()).ToList();
@@ -431,9 +436,11 @@ sealed partial class App
                 var d = downloads[index];
                 var x = d.Detail;
                 string link = x.Link is { Length: > 0 } l ? l : $"ed2k://|file|{d.Name}|{d.Size}|{d.Hash}|/";
-                string state = $"{d.StateText} · {d.ProgressText} de {d.SizeText} · {x.PartsDone}/{x.PartsTotal} partes verificadas · restante {d.EtaText}";
+                string state = $"{d.StateText} · {d.ProgressText} de {d.SizeText} · {x.PartsDone}/{x.PartsTotal} partes · {x.InFlightBlocks ?? 0} bloques en vuelo · restante {d.EtaText}";
                 string sources = $"{d.Sources} vivas · {x.Transferring ?? 0} transfiriendo · {x.QueuedSources ?? 0} en cola" +
-                                 (x.CorruptedBytes is > 0 ? $" · {DownloadItem.FormatBytes(x.CorruptedBytes.Value)} corruptos descartados" : "");
+                                 (x.CorruptedBytes is > 0 ? $" · {DownloadItem.FormatBytes(x.CorruptedBytes.Value)} corruptos" : "") +
+                                 (x.UploadedBytes is > 0 ? $" · subido {DownloadItem.FormatBytes(x.UploadedBytes.Value)}" : "") +
+                                 (x.FreeBytes is { } free ? $" · {DownloadItem.FormatBytes(free)} libres en destino" : "");
                 var lines = new List<Line> { Field("Archivo", d.Name, Theme.Strong), Field("Estado", state, d.State is 4 or 5 ? Theme.Error : "") };
                 if (d.State is 4 or 5 && x.ErrorText is { } error) lines.Add(Field("Error", error, Theme.Error));
                 else if (x.Warning is { } warn) lines.Add(Field("Aviso", "⚠ " + warn, Theme.Warn));

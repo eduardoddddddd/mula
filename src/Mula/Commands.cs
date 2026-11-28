@@ -34,6 +34,7 @@ sealed partial class App
         new("vista", "", "Modo secuencial y vista previa por HTTP de la selección (Alt+V)", _ => PreviewAsync()),
         new("filtrar", "[texto !excluir >100m <4g]", "Filtrar Buscar o Compartidos (sin nada, quita el filtro)", a => { Filter(a); return Task.CompletedTask; }, Aliases: ["filtro"]),
         new("ordenar", "[fuentes | tamaño | nombre]", "Ordenar Buscar o Compartidos (Alt+S cambia)", a => { CycleSort(a); return Task.CompletedTask; }),
+        new("inspector", "", "Inspector de la descarga seleccionada; en Compartidos, la red (Alt+I)", _ => { OpenInspector(); return Task.CompletedTask; }),
         new("copiar", "", "Copiar el enlace ed2k de la fila al portapapeles de tu equipo (Alt+Y)", _ => { CopyLink(); return Task.CompletedTask; }),
         new("vigilar", "[\"consulta\" --min X --max Y --ext a,b | borrar n]", "Búsquedas que se repiten solas y añaden lo nuevo; sin nada, las lista", WatchAsync),
         new("conectar", "[ip:puerto]", "Conectar al servidor seleccionado o al indicado", ConnectServerAsync),

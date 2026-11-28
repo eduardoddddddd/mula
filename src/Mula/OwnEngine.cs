@@ -57,6 +57,8 @@ sealed class OwnEngine : IAsyncDisposable
     private uint nextEcId = 1;
     private uint limitDown, limitUp;
     private DateTime lastFirewallAck = DateTime.MinValue;
+    private DateTime? lastFirewallCheck, lastPublish;
+    private int publishedSourceCount, publishedKeywordCount;
 
     // Publicación en Kad: cuándo se publicó cada fuente y cada palabra.
     private readonly ConcurrentDictionary<string, DateTime> publishedSources = new();
@@ -150,6 +152,47 @@ sealed class OwnEngine : IAsyncDisposable
         }
         catch (SocketException e) { Log($"Subida: no puedo escuchar en TCP {profile.TcpPort} ({e.Message}); solo se descargará."); }
     }
+
+    // ---------------- Inspector ----------------
+
+    private DownloadInspect Inspect(Item i)
+    {
+        var m = i.Manager;
+        var status = m?.Status();
+        var file = i.File;
+        string map = i.Complete ? new string('V', PartsOf(i.Link)) : file is null ? "" : new string(file.PartMap().Select(b => "-PFV"[b]).ToArray());
+        string dest = i.FinalPath is { } done ? Path.GetDirectoryName(done)! : DestinationFor(i.Link.Name);
+        long? free = null;
+        try { free = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(dest))!).AvailableFreeSpace; } catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException) { }
+        var now = DateTime.UtcNow;
+        var sources = (m?.Sources ?? []).OrderBy(s => s.State switch { SourceState.Downloading => 0, SourceState.Queued => 1, SourceState.Connecting => 2, SourceState.Waiting => 3, SourceState.NothingNeeded => 4, _ => 5 })
+            .ThenByDescending(s => s.Bytes)
+            .Select(s => new SourceRow(s.Peer ?? "?", s.Source.Key, s.Origin.Length > 0 ? s.Origin : "—", s.State.ToString(), s.Obfuscated, s.Compressed, s.Speed, s.Bytes,
+                s.State == SourceState.Downloading ? s.CurrentBlock : null, s.QueueRank, s.PreviousRank,
+                s.NextTry > now ? (s.NextTry - now).TotalSeconds : null, s.Detail)).ToArray();
+        double speed = status?.Speed ?? 0;
+        double? eta = speed > 1 && !i.Complete ? (i.Link.Size - (file?.BytesDone ?? 0)) / speed : null;
+        return new DownloadInspect(i.Link.Name, i.Link.HashHex, i.Link.Size, i.Complete ? i.Link.Size : file?.BytesDone ?? 0, map,
+            m?.Availability() ?? [], file?.InFlightBlocks ?? 0, file?.CorruptedBytes ?? 0, speed, m?.AverageSpeed ?? 0, m?.PeakSpeed ?? 0, eta,
+            file?.NeedsHashSet ?? false, [.. (m?.ReportedNames ?? []).Distinct()], m?.Warning, file?.DataPath ?? i.FinalPath ?? "", dest, free,
+            Interlocked.Read(ref library.Stats(i.Link).Uploaded), i.Sequential, i.Sequential && preview is not null ? preview.UrlFor(i.Link) : null, sources);
+    }
+
+    private NetInspect InspectNetwork()
+    {
+        var snapshot = uploads?.Snapshot() ?? [];
+        UploadRow Row(UploadSnapshot u) => new(u.Peer, u.File, u.State.ToString(), u.Speed, u.SessionBytes, u.SlotProgress, u.CompressionSaved, u.Modifier, u.Score, u.Waiting.TotalMinutes, u.TotalBytes);
+        var buckets = new int[128];
+        if (kad is { } k) foreach (var (bucket, count) in k.Table.Histogram()) if (bucket is >= 0 and < 128) buckets[bucket] = count;
+        return new NetInspect(kad is null ? null : KadIo.IdHex(kad.Id), kad?.PublicIp?.ToString(), TcpPort, kad?.LocalPort ?? 0, TcpOpen, kad?.Table.Count ?? 0, buckets,
+            uploads?.Slots ?? 0, uploads?.Speed ?? 0, Interlocked.Read(ref uploads is null ? ref zero : ref uploads.TotalUploaded),
+            uploads is null ? 0 : Interlocked.Read(ref uploads.CompressionSaved),
+            [.. snapshot.Where(u => u.State != UploadState.Waiting).Select(Row)], [.. snapshot.Where(u => u.State == UploadState.Waiting).Take(50).Select(Row)],
+            library.Count, library.Hashing, publishedSourceCount, publishedKeywordCount, lastPublish, lastFirewallCheck,
+            "sin UPnP: abre TcpPort en el router (bloque 2 pendiente)");
+    }
+
+    private static long zero;
 
     // ---------------- Búsquedas vigiladas ----------------
 
@@ -381,6 +424,7 @@ sealed class OwnEngine : IAsyncDisposable
         try
         {
             var started = DateTime.UtcNow;
+            lastFirewallCheck = started;
             var ips = await node.RequestFirewallCheckAsync(userHash, TcpPort, 0x01, token: life.Token);
             await Task.Delay(TimeSpan.FromSeconds(45), life.Token);
             bool open = lastFirewallAck >= started;
@@ -429,7 +473,13 @@ sealed class OwnEngine : IAsyncDisposable
                     await Task.Delay(TimeSpan.FromSeconds(3), life.Token);
                     if (!TcpOpen) break;
                 }
-                if (sources + keywords > 0) Log($"Kad: publicadas {sources} fuentes y {keywords} palabras");
+                if (sources + keywords > 0)
+                {
+                    Log($"Kad: publicadas {sources} fuentes y {keywords} palabras");
+                    lastPublish = DateTime.UtcNow;
+                    publishedSourceCount = publishedSources.Count;
+                    publishedKeywordCount = publishedKeywords.Count;
+                }
             }
         }
         catch (OperationCanceledException) { }
@@ -760,6 +810,14 @@ sealed class OwnEngine : IAsyncDisposable
                 return Ok();
             }
             case 0x08: return Ok();
+            case 0xF4: // propia: inspector de una descarga (JSON)
+            {
+                var item = Selected(request).FirstOrDefault();
+                if (item is null) return Fail("Esa descarga ya no está en la cola.");
+                return new(0xF4, EcTag.Text(0, TelemetryJson.Write(Inspect(item))));
+            }
+            case 0xF5: // propia: subidas, cola y Kad (JSON)
+                return new(0xF5, EcTag.Text(0, TelemetryJson.Write(InspectNetwork())));
             case 0xF1: // propia: vigilar una búsqueda
             {
                 string query = request.Find(0)?.String?.Trim() ?? "";
@@ -866,8 +924,18 @@ sealed class OwnEngine : IAsyncDisposable
                 .. i.Manager?.Warning is { } warning ? [EcTag.Text(0x2F7, warning)] : Array.Empty<EcTag>(),
                 .. i.Sequential && preview is not null ? [EcTag.Text(0x2FD, preview.UrlFor(i.Link))] : Array.Empty<EcTag>(),
                 EcTag.Integer(0x2FE, i.Sequential ? 1ul : 0),
+                EcTag.Integer(0x2E7, (ulong)(i.File?.InFlightBlocks ?? 0)),
+                EcTag.Integer(0x2E9, (ulong)Math.Max(0, Interlocked.Read(ref library.Stats(i.Link).Uploaded))),
+                .. FreeBytes(i) is { } freeBytes ? [EcTag.Integer(0x2E8, (ulong)freeBytes)] : Array.Empty<EcTag>(),
             ]
         };
+    }
+
+    private long? FreeBytes(Item i)
+    {
+        if (i.Complete) return null;
+        try { return new DriveInfo(Path.GetPathRoot(Path.GetFullPath(DestinationFor(i.Link.Name)))!).AvailableFreeSpace; }
+        catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException) { return null; }
     }
 
     /// <summary>Partes con datos (las que se ven en la ficha): un archivo de PARTSIZE exacto tiene una.</summary>

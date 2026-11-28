@@ -4,14 +4,14 @@ using AmuleModern.Amule;
 
 namespace Mula;
 
-enum View { Descargas, Buscar, Servidores, Compartidos, Registro, Ayuda }
+enum View { Descargas, Buscar, Servidores, Compartidos, Red, Registro, Ayuda, Inspector }
 enum Tone { Info, Ok, Warn, Error }
 
 sealed partial class App(Engine engine, bool autoStart)
 {
     // El motor propio solo usa Kad: sin pestaña de Servidores.
     private readonly View[] Tabs = engine.IsOwn
-        ? [View.Descargas, View.Buscar, View.Compartidos, View.Registro]
+        ? [View.Descargas, View.Buscar, View.Compartidos, View.Red, View.Registro]
         : [View.Descargas, View.Buscar, View.Servidores, View.Compartidos, View.Registro];
     private readonly Terminal term = new();
     private readonly Channel<TermEvent> events = Channel.CreateUnbounded<TermEvent>();
@@ -141,6 +141,8 @@ sealed partial class App(Engine engine, bool autoStart)
                     "up" => K(ConsoleKey.UpArrow), "down" => K(ConsoleKey.DownArrow), "left" => K(ConsoleKey.LeftArrow), "right" => K(ConsoleKey.RightArrow),
                     "esc" => K(ConsoleKey.Escape, '\x1b'), "del" => K(ConsoleKey.Delete), "bs" => K(ConsoleKey.Backspace, '\b'), "space" => K(ConsoleKey.Spacebar, ' '),
                     "c-left" => K(ConsoleKey.LeftArrow, ctrl: true), "c-right" => K(ConsoleKey.RightArrow, ctrl: true), "c-w" => K(ConsoleKey.W, '\x17', ctrl: true),
+                    // {a-i}, {a-v}…: Alt+letra
+                    ['a', '-', var letter] when char.IsAsciiLetterLower(letter) => new ConsoleKeyInfo(letter, ConsoleKey.A + (letter - 'a'), false, true, false),
                     _ => null
                 };
                 if (token.StartsWith("wait")) { Thread.Sleep(token.Length > 4 ? int.Parse(token[4..]) * 1000 : 1000); continue; }
@@ -224,6 +226,7 @@ sealed partial class App(Engine engine, bool autoStart)
                 lastServers = DateTime.UtcNow;
             }
             if (view == View.Compartidos) sharedAll = [.. (await client.GetSharedFilesAsync(life.Token)).OrderBy(s => s.Name, StringComparer.CurrentCultureIgnoreCase)];
+            if (engine.IsOwn && view is View.Inspector or View.Red) await RefreshInspectorAsync(client);
             if (view == View.Registro) log = (await client.GetActivityLogAsync(life.Token)).Replace("\r", "").Split('\n', StringSplitOptions.RemoveEmptyEntries);
             if (SearchActive && searches.LiveTab is { } live)
             {
@@ -313,6 +316,8 @@ sealed partial class App(Engine engine, bool autoStart)
         // Alt+letra para no robarle letras a la caja de entrada (una «v» suelta debe poder escribirse).
         if (key.Modifiers.HasFlag(ConsoleModifiers.Alt) && view == View.Descargas && (key.Key == ConsoleKey.V || key.KeyChar is 'v' or 'V')) { await PreviewAsync(); return; }
         if (key.Modifiers.HasFlag(ConsoleModifiers.Alt) && (key.Key == ConsoleKey.Y || key.KeyChar is 'y' or 'Y')) { CopyLink(); return; }
+        if (key.Modifiers.HasFlag(ConsoleModifiers.Alt) && (key.Key == ConsoleKey.I || key.KeyChar is 'i' or 'I')) { OpenInspector(); return; }
+        if (view == View.Inspector && empty && key.KeyChar is '1' or '2') { inspectTab = key.KeyChar - '0'; inspectScroll = 0; return; }
         if (key.Modifiers.HasFlag(ConsoleModifiers.Alt) && view is View.Buscar or View.Compartidos && (key.Key == ConsoleKey.S || key.KeyChar is 's' or 'S')) { CycleSort(); return; }
 
         switch (key.Key)
@@ -337,6 +342,7 @@ sealed partial class App(Engine engine, bool autoStart)
             case ConsoleKey.Escape:
                 if (!empty) ClearInput();
                 else if (view == View.Ayuda) view = beforeHelp;
+                else if (view == View.Inspector) ShowView(View.Descargas);
                 else if (marks.TryGetValue(view, out var set) && set.Count > 0) { set.Clear(); Say("Selección vaciada.", Tone.Info); }
                 return;
             case ConsoleKey.UpArrow:
