@@ -114,6 +114,36 @@ Referencia: código de aMule 3.0.1 (`github.com/amule-org/amule`, etiqueta `3.0.
 
 Estimación (sesiones largas de agente): fases 1-3, 3-4; fase 4, 2-3; fases 5-6, 6-8 más pruebas en la red real.
 
+## Después de la fase 6 (28-11-2026)
+
+- **Bloque 1, pulido.**
+  - Mover el terminado entre volúmenes (copia a `.tmp`, renombra y borra) y estado 5 «Sin espacio».
+  - Fuentes del enlace al arrancar, y las nuevas de un enlace repetido se suman. Hasta 30 fuentes buenas se guardan en el `.part.json`.
+  - Mensajes reales al añadir, y validación inmediata de la búsqueda.
+  - En la interfaz del motor propio: sin órdenes de servidores, ficha con partes, fuentes, corruptos y error, y telemetría de subida.
+  - En Buscar: «ya en biblioteca», Media* y PublishInfo. Kad no da fuentes completas: PublishInfo son nombres, publicadores y confianza.
+- **Bloque 3, escudo y vista previa.**
+  - `FakeCheck`: avisos en los resultados, cabecera del bloque 0 frente a la extensión, y nombres de `OP_REQFILENAMEANSWER`.
+  - Modo secuencial: bloque inicial y final primero, luego las partes en orden.
+  - `PreviewServer`: HTTP con `Range` en 127.0.0.1:60790.
+- **Bloque 4, interfaz por SSH, vigiladas, post-procesado y CLI.**
+  - `/filtrar`, `/ordenar`, OSC 52 (Alt+Y) y `/vigilar` (`vigiladas.json`).
+  - Destinos por tipo, extracción segura de zips de audio, `OnCompleteUrl` y `OnCompleteCmd`.
+  - `--json` y `mula bajar`, `pausa`, `reanudar`, `cancelar` y `limpiar`.
+  - Kad corta una búsqueda en cuanto contestan los nodos consultados (o 5 de cada 6 y 4 s de silencio). El motor lo avisa con la etiqueta 0x2FF.
+- **Inspector.**
+  - Alt+I en Descargas: mapa de partes, salud del archivo y fuentes en vivo.
+  - Pestaña Red: huecos, cola y Kad.
+  - Telemetría en JSON por las operaciones EC propias 0xF4 y 0xF5.
+- **Bloque 2 (UPnP/NAT-PMP), sin hacer a propósito.** El router de casa tiene UPnP apagado y no habla NAT-PMP, así que el código no serviría allí sin cambiar antes la seguridad del router. Ver la conversación del 28-11-2026.
+- **Etiquetas y operaciones EC propias** (amuled no las tiene):
+  - Estadísticas: 0x2F0 (resumen).
+  - Descargas: 0x2F2-0x2F7 (partes, cola, corruptos, error, aviso), 0x2FD-0x2FE (vista previa, secuencial) y 0x2E7-0x2E9 (en vuelo, libre, subido).
+  - Resultados: 0x2F8-0x2FB (media, aviso, en biblioteca, PublishInfo) y 0x2FF (búsqueda terminada).
+  - Vigiladas: 0x2E0-0x2E6.
+  - Operaciones: 0xF0 (secuencial), 0xF1-0xF3 (vigiladas), 0xF4 y 0xF5 (inspector).
+- 197 pruebas locales.
+
 ## Decisiones
 
 - Intercambio de fuentes: solo SX1 (OP_REQUESTSOURCES, 16 bytes), anunciado como versión 4 en misc1. No se anuncia SX2: aMule 3.0.1 manda OP_REQUESTSOURCES2 suelto a quien dice soportarlo, pero al recibirlo comprueba que la carga mida 16 bytes, y mide 19, así que corta la conexión (`ClientTCPSocket.cpp`). Entre dos aMule no se nota porque van dentro de OP_MULTIPACKET, y eso no lo implementamos.
