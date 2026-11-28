@@ -70,7 +70,7 @@ Compartir y subir (fase 6), servidores eD2k (solo Kad), límites de velocidad y 
 .\scripts\Install.ps1
 ```
 
-Publica en `%USERPROFILE%\.mulain` y lo añade al PATH de usuario. Necesita el runtime de .NET 10. Si el motor está en marcha, antes: `mula parar`. No se instala en AppData a propósito: una instalación hecha desde dentro de una app MSIX (por ejemplo, una sesión de Claude de escritorio) acaba en la copia privada de AppData de esa app, invisible para SSH.
+Publica en `%USERPROFILE%\.mula\bin` y lo añade al PATH de usuario. Necesita el runtime de .NET 10. Si el motor está en marcha, antes: `mula parar`. No se instala en AppData a propósito: una instalación hecha desde dentro de una app MSIX (por ejemplo, una sesión de Claude de escritorio) acaba en la copia privada de AppData de esa app, invisible para SSH.
 
 Opciones: `--perfil <carpeta>` (o `MULA_PROFILE`). Con `--amule` (o `MULA_MOTOR=amule`) mula vuelve a manejar el `amuled` de aMule Modern en vez del motor propio; queda como salida de emergencia.
 
